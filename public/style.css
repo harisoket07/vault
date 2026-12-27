@@ -2838,3 +2838,18 @@ button.user-profile-card:hover {
     font-weight: 700;
     letter-spacing: 0.08em;
 }
+
+/* ---------- Scène 3D : bords fondus, pas de coupure nette ---------- */
+#three-container {
+    width: 720px;
+    height: 720px;
+    right: -70px;
+    -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 58%, transparent 72%);
+    mask-image: radial-gradient(circle at 50% 50%, #000 58%, transparent 72%);
+}
+
+@media (max-width: 1180px) {
+    #three-container {
+        right: -220px;
+    }
+}
