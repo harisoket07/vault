@@ -74,20 +74,8 @@ body {
 }
 
 /* ============================================================
-   BACKGROUND EFFECTS (Cyber Grid & Atmospheric Glow)
+   BACKGROUND EFFECTS (Atmospheric Glow)
    ============================================================ */
-.background-grid {
-    position: fixed;
-    inset: 0;
-    pointer-events: none;
-    z-index: -3;
-    background-image:
-        linear-gradient(rgba(0, 240, 255, 0.025) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(0, 240, 255, 0.025) 1px, transparent 1px);
-    background-size: 40px 40px;
-    mask-image: radial-gradient(circle at 50% 40%, black 20%, transparent 80%);
-}
-
 .glow-orb {
     position: fixed;
     border-radius: 50%;

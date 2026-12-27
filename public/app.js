@@ -2262,6 +2262,7 @@
        VISUALISATION 3D (THREE.JS r128)
        Coffre en acier à reflets (environnement procédural), porte
        circulaire à volant, socle holographique, orbites et particules.
+       Un clic sur le coffre ouvre ou referme la porte.
        Ne tourne que lorsque la page d'accueil est réellement visible.
     ========================================================= */
     function initThreeVaultVisualization() {
@@ -2471,17 +2472,100 @@
             vaultGroup.add(facadeLine);
 
             // Porte circulaire
-            const doorGroup = new THREE.Group();
-            doorGroup.position.set(0, -0.08, FRONT + 0.04);
-            vaultGroup.add(doorGroup);
+            const DOOR_Y = -0.08;
+            const HINGE_X = -1.14;   // bord gauche de la porte : axe d'ouverture
 
-            const seam = new THREE.Mesh(new THREE.TorusGeometry(1.2, 0.022, 12, 96), neonCyan);
-            seam.position.z = 0.01;
-            doorGroup.add(seam);
+            // Le pivot est placé sur les charnières ; la porte tourne autour.
+            const doorPivot = new THREE.Group();
+            doorPivot.position.set(HINGE_X, DOOR_Y, FRONT + 0.04);
+            vaultGroup.add(doorPivot);
+
+            const doorGroup = new THREE.Group();
+            doorGroup.position.x = -HINGE_X;
+            doorPivot.add(doorGroup);
+
+            // Joint lumineux : solidaire du coffre, il reste en place porte ouverte
+            const seam = new THREE.Mesh(
+                new THREE.TorusGeometry(1.2, 0.022, 12, 96),
+                new THREE.MeshBasicMaterial({ color: 0x35f3ff, toneMapped: false })
+            );
+            seam.position.set(0, DOOR_Y, FRONT + 0.066);
+            vaultGroup.add(seam);
+
+            // Intérieur du coffre (visible porte ouverte) : une texture en
+            // dégradé donne l'illusion de profondeur.
+            const cavityTexture = canvasTexture(512, (ctx, size) => {
+                const c = size / 2;
+                const g = ctx.createRadialGradient(c, c * 0.92, 0, c, c, c);
+                g.addColorStop(0, "#061a38");
+                g.addColorStop(0.3, "#030c1c");
+                g.addColorStop(0.75, "#01050c");
+                g.addColorStop(1, "#000205");
+                ctx.fillStyle = g;
+                ctx.fillRect(0, 0, size, size);
+
+                // Parois : anneaux de plus en plus serrés vers le fond
+                [0.9, 0.74, 0.6, 0.48, 0.38].forEach((r, i) => {
+                    ctx.beginPath();
+                    ctx.arc(c, c, c * r, 0, Math.PI * 2);
+                    ctx.strokeStyle = `rgba(0,240,255,${0.34 - i * 0.05})`;
+                    ctx.lineWidth = 3 - i * 0.4;
+                    ctx.stroke();
+                });
+
+                // Étagères
+                ctx.fillStyle = "rgba(90,150,255,0.22)";
+                ctx.fillRect(c * 0.42, c * 1.3, c * 1.16, 5);
+                ctx.fillRect(c * 0.5, c * 0.72, c * 1.0, 4);
+            });
+            const cavity = new THREE.Mesh(
+                new THREE.CircleGeometry(1.12, 64),
+                new THREE.MeshBasicMaterial({ map: cavityTexture, toneMapped: false })
+            );
+            cavity.position.set(0, DOOR_Y, FRONT + 0.064);   // juste devant le cadre de façade
+            vaultGroup.add(cavity);
+
+            // Cœur de données : sort du coffre quand la porte s'ouvre
+            const core = new THREE.Group();
+            core.position.set(0, DOOR_Y, FRONT + 0.1);
+            core.scale.setScalar(0.001);
+            core.visible = false;
+            vaultGroup.add(core);
+
+            const coreShell = new THREE.Mesh(
+                new THREE.IcosahedronGeometry(0.42, 0),
+                new THREE.MeshBasicMaterial({ color: 0x7df9ff, wireframe: true, transparent: true, opacity: 0.9, toneMapped: false })
+            );
+            core.add(coreShell);
+
+            const coreGem = new THREE.Mesh(
+                new THREE.OctahedronGeometry(0.22, 0),
+                new THREE.MeshStandardMaterial({
+                    color: 0x9af7ff, emissive: 0x00d5ff, emissiveIntensity: 1.4,
+                    metalness: 0.2, roughness: 0.15, flatShading: true
+                })
+            );
+            core.add(coreGem);
+
+            const coreGlow = glowSprite(0x35f3ff, 1.5, 0);
+            core.add(coreGlow);
+
+            const coreLight = new THREE.PointLight(0x35f3ff, 0, 7);
+            coreLight.position.set(0, DOOR_Y, FRONT + 0.9);
+            vaultGroup.add(coreLight);
 
             const doorPlate = new THREE.Mesh(disc(1.1, 1.14, 0.24), steelDoor);
             doorPlate.position.z = 0.12;
             doorGroup.add(doorPlate);
+
+            // Dos de la porte (visible une fois ouverte) : plaque mate et verrous
+            const doorBack = new THREE.Mesh(disc(1.08, 1.08, 0.03), steelInset);
+            doorBack.position.z = -0.016;
+            doorGroup.add(doorBack);
+
+            const backRing = new THREE.Mesh(new THREE.TorusGeometry(0.7, 0.03, 10, 64), chrome);
+            backRing.position.z = -0.035;
+            doorGroup.add(backRing);
 
             const doorRim = new THREE.Mesh(new THREE.TorusGeometry(1.08, 0.055, 16, 96), chrome);
             doorRim.position.z = 0.24;
@@ -2659,10 +2743,46 @@
 
             /* ---------- Interaction ---------- */
             let mouseX = 0, mouseY = 0;
+            let pointerX = 0, pointerY = 0, pointerMoved = false;
             window.addEventListener("mousemove", event => {
                 mouseX = event.clientX / window.innerWidth - 0.5;
                 mouseY = event.clientY / window.innerHeight - 0.5;
+                pointerX = event.clientX;
+                pointerY = event.clientY;
+                pointerMoved = true;
             }, { passive: true });
+
+            // Ouverture / fermeture au clic. Le conteneur 3D laisse passer
+            // les clics (pointer-events: none) pour ne jamais masquer les
+            // boutons de la page : on teste donc nous-mêmes, par lancer de
+            // rayon, si le clic tombe sur le coffre.
+            const raycaster = new THREE.Raycaster();
+            const pointerNdc = new THREE.Vector2();
+            const INTERACTIVE = "button, a, input, select, textarea, label, .modal-overlay";
+            let doorTarget = 0;     // 0 = fermé, 1 = ouvert
+            let doorProgress = 0;
+
+            function hitsVault(clientX, clientY) {
+                const rect = renderer.domElement.getBoundingClientRect();
+                if (!rect.width || !rect.height) return false;
+                if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return false;
+                pointerNdc.set(
+                    ((clientX - rect.left) / rect.width) * 2 - 1,
+                    -((clientY - rect.top) / rect.height) * 2 + 1
+                );
+                raycaster.setFromCamera(pointerNdc, camera);
+                return raycaster.intersectObject(vaultGroup, true).length > 0;
+            }
+
+            document.addEventListener("click", event => {
+                if (!isVisible()) return;
+                if (event.target.closest && event.target.closest(INTERACTIVE)) return;
+                if (!hitsVault(event.clientX, event.clientY)) return;
+
+                doorTarget = doorTarget === 1 ? 0 : 1;
+                if (reduceMotion) doorProgress = doorTarget;
+                wake();
+            });
 
             const isVisible = () =>
                 !document.hidden &&
@@ -2711,13 +2831,45 @@
                 // Le volant tourne par à-coups, comme une combinaison
                 const cycle = t % 6;
                 const turn = cycle < 1.6 ? (1 - Math.cos((cycle / 1.6) * Math.PI)) / 2 : 1;
-                wheel.rotation.z = -(Math.floor(t / 6) + turn) * (Math.PI * 0.8);
+
+                // Ouverture : le volant tourne, la porte pivote, le cœur sort.
+                if (doorProgress !== doorTarget) {
+                    const step = dt / 1.7;
+                    doorProgress = doorTarget > doorProgress
+                        ? Math.min(doorTarget, doorProgress + step)
+                        : Math.max(doorTarget, doorProgress - step);
+                }
+                const smooth = (x) => {
+                    const v = Math.min(1, Math.max(0, x));
+                    return v * v * (3 - 2 * v);
+                };
+                const unlock = smooth(doorProgress / 0.34);
+                const swing = smooth((doorProgress - 0.28) / 0.72);
+                const reveal = smooth((doorProgress - 0.55) / 0.45);
+
+                wheel.rotation.z = -(Math.floor(t / 6) + turn) * (Math.PI * 0.8) - unlock * Math.PI * 2.5;
+                doorPivot.rotation.y = -swing * 1.95;
+
+                core.visible = reveal > 0.001;
+                core.scale.setScalar(Math.max(0.001, reveal));
+                core.position.z = FRONT + 0.1 + reveal * 0.85;
+                core.position.y = DOOR_Y + reveal * 0.08 + Math.sin(t * 1.6) * 0.04 * reveal;
+                coreShell.rotation.set(t * 0.5, t * 0.8, 0);
+                coreGem.rotation.set(-t * 0.9, t * 1.3, 0);
+                coreGlow.material.opacity = reveal * (0.4 + 0.15 * Math.sin(t * 2.6));
+                coreLight.intensity = reveal * 2.2;
+
+                // Survol : curseur « main » quand la souris est sur le coffre
+                if (pointerMoved) {
+                    pointerMoved = false;
+                    homePage.style.cursor = hitsVault(pointerX, pointerY) ? "pointer" : "";
+                }
 
                 // Pulsations lumineuses
                 const pulse = 0.5 + 0.5 * Math.sin(t * 2.2);
                 hubGlow.material.opacity = 0.4 + pulse * 0.3;
                 hubGlow.scale.setScalar(0.9 + pulse * 0.25);
-                seam.material.color.setHSL(0.51, 1, 0.52 + pulse * 0.14);
+                seam.material.color.setHSL(0.51, 1, 0.52 + pulse * 0.14 + swing * 0.12);
                 facadeLine.material.opacity = 0.35 + pulse * 0.3;
                 leds.forEach((led, i) => {
                     led.scale.setScalar(Math.sin(t * 3 + i * 1.4) > -0.6 ? 1 : 0.55);
