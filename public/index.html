@@ -3,6 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="VaultBridge — gestionnaire de mots de passe chiffré de bout en bout dans votre navigateur.">
+    <meta name="theme-color" content="#040711">
+    <meta name="color-scheme" content="dark">
+    <meta name="referrer" content="no-referrer">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23081224'/%3E%3Cpath d='M32 12l17 10v20L32 52 15 42V22z' fill='none' stroke='%2300f0ff' stroke-width='4' stroke-linejoin='round'/%3E%3C/svg%3E">
     <title>VaultBridge — Coffre-Fort Numérique Sécurisé</title>
     
     <!-- Polices & Feuilles de style -->
@@ -11,8 +16,8 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/style.css">
     
-    <!-- Bibliothèques externes -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- Three.js est servi localement (aucun CDN de scripts) ; seul le CAPTCHA Turnstile est externe -->
+    <script src="/vendor/three.r128.min.js" defer></script>
     <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit" async defer></script>
 </head>
 <body>
@@ -54,17 +59,17 @@
 
             <div class="feature-cards-row">
                 <div class="feature-pill-card">
-                    <span class="icon">🛡️</span>
+                    <span class="icon" aria-hidden="true">🛡️</span>
                     <strong>AES-256-GCM</strong>
-                    <small>Chiffrement militaire côté navigateur</small>
+                    <small>Chiffrement authentifié, dans votre navigateur</small>
                 </div>
                 <div class="feature-pill-card">
-                    <span class="icon">⚡</span>
+                    <span class="icon" aria-hidden="true">⚡</span>
                     <strong>Zéro Connaissance</strong>
-                    <small>Le serveur n'a jamais accès à vos clés</small>
+                    <small>Votre mot de passe maître ne quitte jamais cet appareil</small>
                 </div>
                 <div class="feature-pill-card">
-                    <span class="icon">🔒</span>
+                    <span class="icon" aria-hidden="true">🔒</span>
                     <strong>Anti-Brute-Force</strong>
                     <small>Délai progressif et protection Turnstile</small>
                 </div>
@@ -78,9 +83,9 @@
                 <h2 id="auth-title">Connexion</h2>
             </div>
 
-            <div class="auth-tabs">
-                <button type="button" class="auth-tab-btn active" id="login-tab">Connexion</button>
-                <button type="button" class="auth-tab-btn" id="register-tab">Inscription</button>
+            <div class="auth-tabs" role="tablist" aria-label="Connexion ou inscription">
+                <button type="button" class="auth-tab-btn active" id="login-tab" role="tab" aria-selected="true">Connexion</button>
+                <button type="button" class="auth-tab-btn" id="register-tab" role="tab" aria-selected="false">Inscription</button>
             </div>
 
             <!-- Formulaire Connexion -->
@@ -118,7 +123,7 @@
                     </div>
                 </div>
 
-                <div class="turnstile-wrapper" id="login-turnstile-wrapper" style="display:none; margin: 10px 0;">
+                <div class="turnstile-wrapper" id="login-turnstile-wrapper" hidden>
                     <div id="login-turnstile" data-theme="dark"></div>
                 </div>
 
@@ -128,7 +133,7 @@
             </form>
 
             <!-- Formulaire Inscription -->
-            <form id="register-form" style="display:none">
+            <form id="register-form" hidden>
                 <div class="form-group">
                     <label class="form-label" for="register-name">Nom complet</label>
                     <div class="form-input-wrap">
@@ -137,6 +142,7 @@
                             class="form-input"
                             type="text"
                             placeholder="Ex : Alex Mercer"
+                            maxlength="100"
                             autocomplete="name"
                             required>
                     </div>
@@ -164,6 +170,7 @@
                             type="password"
                             placeholder="Min. 8 caractères (recommandé 16+)"
                             minlength="8"
+                            maxlength="128"
                             autocomplete="new-password"
                             required>
                         <button
@@ -184,7 +191,7 @@
                         </div>
                         <div class="strength-label-row">
                             <span>Robustesse</span>
-                            <span id="reg-strength-label" style="font-weight:600">Entrez un mot de passe</span>
+                            <span id="reg-strength-label" class="strength-label-value">Entrez un mot de passe</span>
                         </div>
                     </div>
                 </div>
@@ -203,7 +210,7 @@
                     </div>
                 </div>
 
-                <div class="turnstile-wrapper" id="register-turnstile-wrapper" style="display:none; margin: 10px 0;">
+                <div class="turnstile-wrapper" id="register-turnstile-wrapper" hidden>
                     <div id="register-turnstile" data-theme="dark"></div>
                 </div>
 
@@ -212,10 +219,10 @@
                 </button>
             </form>
 
-            <div class="auth-feedback-box" id="auth-message"></div>
+            <div class="auth-feedback-box" id="auth-message" role="alert"></div>
 
             <div class="auth-security-notice">
-                <span>🔐 Note de sécurité :</span> Votre mot de passe maître sert à dériver la clé AES-256 locale. Ne l'oubliez pas : il est impossible de le réinitialiser côté serveur.
+                <span>🔐 Note de sécurité :</span> Votre mot de passe maître sert à dériver la clé AES-256 locale et n'est jamais envoyé au serveur. Ne l'oubliez pas : personne ne peut le réinitialiser.
             </div>
         </div>
     </main>
@@ -230,48 +237,45 @@
                 <div class="sidebar-logo">⬡</div>
                 <div class="sidebar-title">
                     <strong>VAULTBRIDGE</strong>
-                    <small>v1.1 Secured</small>
+                    <small>v2.0 Secured</small>
                 </div>
             </div>
 
             <div class="sidebar-nav-title">Navigation</div>
-            <nav class="sidebar-nav">
+            <nav class="sidebar-nav" aria-label="Navigation principale">
                 <button type="button" class="nav-item-btn active" data-page="home">
-                    <span class="nav-item-icon">⌂</span>
+                    <span class="nav-item-icon" aria-hidden="true">⌂</span>
                     <span>Accueil</span>
                 </button>
                 <button type="button" class="nav-item-btn" data-page="vault">
-                    <span class="nav-item-icon">▣</span>
+                    <span class="nav-item-icon" aria-hidden="true">▣</span>
                     <span>Mon coffre</span>
                     <span class="nav-item-badge" id="vault-badge-count">0</span>
                 </button>
                 <button type="button" class="nav-item-btn" data-page="dashboard">
-                    <span class="nav-item-icon">◈</span>
+                    <span class="nav-item-icon" aria-hidden="true">◈</span>
                     <span>Sécurité</span>
                 </button>
             </nav>
 
             <div class="sidebar-footer">
-                <div class="user-profile-card">
-                    <div class="user-avatar" id="user-avatar-initials">U</div>
-                    <div class="user-info">
-                        <small>Utilisateur</small>
-                        <strong id="sidebar-user">user@domain.com</strong>
-                    </div>
-                </div>
+                <button type="button" class="user-profile-card" data-action="account" title="Mon compte">
+                    <span class="user-avatar" data-user-initial>U</span>
+                    <span class="user-info">
+                        <small>Mon compte</small>
+                        <strong data-user-email>user@domain.com</strong>
+                    </span>
+                    <span class="user-card-chevron" aria-hidden="true">⚙</span>
+                </button>
 
                 <div class="sidebar-actions-grid">
-                    <button type="button" class="quick-lock-btn" id="quick-lock-btn" title="Verrouiller immédiatement la session">
-                        🔒 Verrouiller
+                    <button type="button" class="quick-lock-btn" data-action="lock" title="Verrouiller immédiatement le coffre">
+                        🔒 <span>Verrouiller</span>
                     </button>
-                    <button type="button" class="logout-trigger-btn" id="logout-btn">
-                        Déconnexion
+                    <button type="button" class="logout-trigger-btn" data-action="logout" title="Se déconnecter">
+                        <span aria-hidden="true">⏻</span> <span>Déconnexion</span>
                     </button>
                 </div>
-
-                <button type="button" class="delete-account-trigger" id="open-delete-account-modal">
-                    Supprimer mon compte
-                </button>
             </div>
         </aside>
 
@@ -286,7 +290,7 @@
 
                 <div class="topbar-controls">
                     <div class="inactivity-pill" title="Auto-verrouillage après 15 minutes d'inactivité">
-                        <span>🔒 Inactivité :</span>
+                        <span>🔒 <span class="inactivity-label">Verrouillage dans</span></span>
                         <span class="timer-val" id="inactivity-timer">15:00</span>
                     </div>
 
@@ -294,6 +298,10 @@
                         <span class="status-beacon"></span>
                         CHIFFREMENT ACTIF
                     </div>
+
+                    <button type="button" class="topbar-account-btn" data-action="account" aria-label="Mon compte">
+                        <span class="user-avatar" data-user-initial>U</span>
+                    </button>
                 </div>
             </header>
 
@@ -323,10 +331,31 @@
                                 🛡️ Bilan de sécurité
                             </button>
                         </div>
+
+                        <!-- Résumé du coffre -->
+                        <div class="home-stats-row">
+                            <button type="button" class="home-stat-tile" data-page="vault" data-filter="all">
+                                <strong id="home-stat-total">0</strong>
+                                <span>Accès enregistrés</span>
+                            </button>
+                            <button type="button" class="home-stat-tile" data-page="dashboard">
+                                <strong id="home-stat-score">—</strong>
+                                <span>Indice de sécurité</span>
+                            </button>
+                            <button type="button" class="home-stat-tile" id="home-issues-tile" data-page="dashboard">
+                                <strong id="home-stat-issues">0</strong>
+                                <span>À corriger</span>
+                            </button>
+                        </div>
+
+                        <div class="home-recent" id="home-recent" hidden>
+                            <div class="home-recent-title">Accès rapide</div>
+                            <div class="home-recent-list" id="home-recent-list"></div>
+                        </div>
                     </div>
 
                     <!-- Visualisation 3D Three.js du coffre -->
-                    <div id="three-container"></div>
+                    <div id="three-container" aria-hidden="true"></div>
                 </div>
             </section>
 
@@ -351,25 +380,39 @@
                     <!-- Colonne gauche : Liste des comptes -->
                     <div class="panel vault-list-panel">
                         <div class="search-box-wrap">
-                            <span class="search-icon">⌕</span>
+                            <span class="search-icon" aria-hidden="true">⌕</span>
                             <input
                                 id="search"
                                 type="search"
-                                placeholder="Rechercher un service ou identifiant... (/)"
+                                placeholder="Rechercher un service, un identifiant…  ( / )"
+                                aria-label="Rechercher dans le coffre"
                                 autocomplete="off">
-                            <button type="button" class="search-clear-btn" id="search-clear">✕</button>
+                            <button type="button" class="search-clear-btn" id="search-clear" aria-label="Effacer la recherche">✕</button>
                         </div>
 
                         <!-- Filtres rapides -->
-                        <div class="filter-pills-row">
+                        <div class="filter-pills-row" role="group" aria-label="Filtrer les accès">
                             <button type="button" class="filter-pill active" data-filter="all">Tous</button>
+                            <button type="button" class="filter-pill" data-filter="favorites">Favoris ★</button>
                             <button type="button" class="filter-pill" data-filter="strong">Forts 🛡️</button>
                             <button type="button" class="filter-pill" data-filter="weak">Faibles ⚠️</button>
                             <button type="button" class="filter-pill" data-filter="reused">Réutilisés 🔁</button>
                         </div>
 
+                        <div class="list-toolbar">
+                            <span id="vault-result-count">0 accès</span>
+                            <label class="sort-control">
+                                <span>Trier par</span>
+                                <select id="vault-sort">
+                                    <option value="name">Nom (A → Z)</option>
+                                    <option value="recent">Modifiés récemment</option>
+                                    <option value="oldest">Les plus anciens</option>
+                                </select>
+                            </label>
+                        </div>
+
                         <!-- Liste déroulante des entrées -->
-                        <div class="vault-items-scroll" id="vault-items"></div>
+                        <div class="vault-items-scroll" id="vault-items" role="list"></div>
                     </div>
 
                     <!-- Colonne droite : Détails de l'entrée sélectionnée -->
@@ -377,7 +420,7 @@
                         <div class="empty-state-view">
                             <div class="empty-state-icon">◈</div>
                             <h3>Aucun accès sélectionné</h3>
-                            <p>Choisissez un compte dans la liste pour afficher ses identifiants et clés de sécurité.</p>
+                            <p>Choisissez un compte dans la liste pour afficher ses identifiants.</p>
                         </div>
                     </div>
                 </div>
@@ -401,17 +444,17 @@
                     </div>
                     <div class="metric-stat-card">
                         <span class="header-label">Mots de passe forts</span>
-                        <strong class="value" id="stat-strong" style="color:var(--state-success)">0</strong>
-                        <small class="subtitle">Entropie élevée (≥ 60 bits)</small>
+                        <strong class="value value-success" id="stat-strong">0</strong>
+                        <small class="subtitle">Robustesse estimée ≥ 72 bits</small>
                     </div>
                     <div class="metric-stat-card">
                         <span class="header-label">Mots de passe vulnérables</span>
-                        <strong class="value" id="stat-alert" style="color:var(--state-danger)">0</strong>
+                        <strong class="value value-danger" id="stat-alert">0</strong>
                         <small class="subtitle">À remplacer d'urgence</small>
                     </div>
                     <div class="metric-stat-card">
                         <span class="header-label">Mots de passe réutilisés</span>
-                        <strong class="value" id="stat-reused" style="color:var(--state-warning)">0</strong>
+                        <strong class="value value-warning" id="stat-reused">0</strong>
                         <small class="subtitle">Partagés sur plusieurs sites</small>
                     </div>
                 </div>
@@ -419,33 +462,33 @@
                 <!-- Jauge de score global -->
                 <div class="security-hero-panel">
                     <div class="score-radial-wrap">
-                        <svg class="score-circle-svg" width="170" height="170">
+                        <svg class="score-circle-svg" width="170" height="170" aria-hidden="true">
                             <circle class="score-bg-ring" stroke-width="12" fill="transparent" r="70" cx="85" cy="85" />
                             <circle class="score-progress-ring" id="score-progress-circle" stroke-width="12" stroke-linecap="round" fill="transparent" r="70" cx="85" cy="85" />
                         </svg>
                         <div class="score-center-text">
-                            <strong id="security-score-val">0%</strong>
+                            <strong id="security-score-val">—</strong>
                             <small>Indice global</small>
                         </div>
                     </div>
 
                     <div class="security-insights-block">
                         <h3>Diagnostic de votre niveau de protection</h3>
-                        <p>
-                            Un score élevé garantit que vos secrets sont résistants aux attaques par dictionnaire, pulvérisation de mots de passe (password spraying) et aux fuites de données croisées.
+                        <p id="security-score-summary">
+                            Ajoutez des accès pour obtenir votre indice de sécurité.
                         </p>
                         <div class="health-checklist">
                             <div class="health-check-item">
                                 <span class="status-icon">✓</span>
-                                <span>Chiffrement asymétrique et dérivation de clé avec 150 000 itérations PBKDF2</span>
+                                <span>Chiffrement AES-256-GCM dans le navigateur, clé dérivée par PBKDF2-SHA256</span>
                             </div>
                             <div class="health-check-item">
                                 <span class="status-icon">✓</span>
-                                <span>Nettoyage automatique du presse-papier système après 30 secondes</span>
+                                <span>Presse-papier nettoyé 30 secondes après la copie d'un mot de passe</span>
                             </div>
                             <div class="health-check-item">
                                 <span class="status-icon">✓</span>
-                                <span>Verrouillage automatique de session après 15 minutes d'inactivité</span>
+                                <span>Verrouillage automatique du coffre après 15 minutes d'inactivité</span>
                             </div>
                         </div>
                     </div>
@@ -456,14 +499,14 @@
                     <div class="audit-subpanel">
                         <h4>⚠️ Mots de passe faibles détectés</h4>
                         <div class="audit-issues-list" id="dashboard-weak-list">
-                            <div style="color:var(--text-dim);font-size:0.85rem;">Aucun mot de passe faible détecté.</div>
+                            
                         </div>
                     </div>
 
                     <div class="audit-subpanel">
                         <h4>🔁 Mots de passe réutilisés</h4>
                         <div class="audit-issues-list" id="dashboard-reused-list">
-                            <div style="color:var(--text-dim);font-size:0.85rem;">Aucune réutilisation détectée.</div>
+                            
                         </div>
                     </div>
                 </div>
@@ -474,39 +517,45 @@
     <!-- =====================================================
          MODAL : AJOUT / MODIFICATION D'UN ACCÈS
     ====================================================== -->
-    <div class="modal-overlay" id="add-modal">
-        <div class="modal-dialog">
+    <div class="modal-overlay" id="add-modal" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="entry-modal-title">
             <div class="modal-header">
                 <h3 id="entry-modal-title">Ajouter un accès au coffre</h3>
-                <button type="button" class="modal-close-btn" id="close-add-modal">✕</button>
+                <button type="button" class="modal-close-btn" data-close-modal aria-label="Fermer">✕</button>
             </div>
 
-            <form id="add-form">
-                <div class="form-group">
-                    <label class="form-label" for="add-name">Nom du service</label>
-                    <input
-                        id="add-name"
-                        class="form-input"
-                        type="text"
-                        placeholder="Ex : GitHub, Google Workspace, ProtonMail"
-                        required>
+            <form id="add-form" autocomplete="off">
+                <div class="form-row-2">
+                    <div class="form-group">
+                        <label class="form-label" for="add-name">Nom du service</label>
+                        <input
+                            id="add-name"
+                            class="form-input"
+                            type="text"
+                            maxlength="200"
+                            placeholder="Ex : GitHub, ProtonMail"
+                            autocomplete="off"
+                            required>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="add-user">Identifiant / Email</label>
+                        <input
+                            id="add-user"
+                            class="form-input"
+                            type="text"
+                            maxlength="200"
+                            placeholder="Ex : alex.mercer@gmail.com"
+                            autocomplete="off"
+                            required>
+                    </div>
                 </div>
 
                 <div class="form-group">
-                    <label class="form-label" for="add-user">Identifiant / Email</label>
-                    <input
-                        id="add-user"
-                        class="form-input"
-                        type="text"
-                        placeholder="Ex : alex.mercer@gmail.com"
-                        required>
-                </div>
-
-                <div class="form-group">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:7px;">
-                        <label class="form-label" for="add-password" style="margin-bottom:0">Mot de passe</label>
-                        <button type="button" class="icon-btn" id="modal-inline-gen-btn" style="padding:3px 8px;font-size:0.75rem;">
-                            ⚡ Générer un mot de passe fort
+                    <div class="form-label-row">
+                        <label class="form-label" for="add-password">Mot de passe</label>
+                        <button type="button" class="icon-btn icon-btn-small" id="modal-inline-gen-btn">
+                            ⚡ Générer
                         </button>
                     </div>
                     <div class="form-input-wrap">
@@ -514,73 +563,125 @@
                             id="add-password"
                             class="form-input"
                             type="password"
+                            maxlength="1000"
                             placeholder="Mot de passe confidentiel"
+                            autocomplete="new-password"
+                            data-secret
                             required>
                         <button
                             type="button"
                             class="toggle-password-btn"
                             data-target="add-password"
-                            aria-label="Afficher/Masquer">
+                            aria-label="Afficher ou masquer le mot de passe" aria-pressed="false">
                             👁
                         </button>
+                    </div>
+                    <div class="strength-meter-wrap">
+                        <div class="strength-bar-track">
+                            <div class="strength-segment" id="add-seg-1"></div>
+                            <div class="strength-segment" id="add-seg-2"></div>
+                            <div class="strength-segment" id="add-seg-3"></div>
+                            <div class="strength-segment" id="add-seg-4"></div>
+                        </div>
+                        <div class="strength-label-row">
+                            <span>Robustesse</span>
+                            <span id="add-strength-label" class="strength-label-value">Entrez un mot de passe</span>
+                        </div>
                     </div>
                 </div>
 
                 <div class="form-group">
-                    <label class="form-label" for="add-icon">Catégorie / Icône</label>
+                    <label class="form-label" for="add-url">Site web <span class="form-label-optional">(facultatif, chiffré)</span></label>
                     <input
-                        id="add-icon"
+                        id="add-url"
                         class="form-input"
                         type="text"
-                        maxlength="8"
-                        value="🔐"
-                        style="width: 75px; text-align: center; font-size: 1.2rem; display:inline-block;">
-                    
-                    <div class="icon-preset-row">
-                        <button type="button" class="icon-preset-btn selected" data-icon="🔐">🔐</button>
-                        <button type="button" class="icon-preset-btn" data-icon="🌐">🌐</button>
-                        <button type="button" class="icon-preset-btn" data-icon="📧">📧</button>
-                        <button type="button" class="icon-preset-btn" data-icon="💳">💳</button>
-                        <button type="button" class="icon-preset-btn" data-icon="💼">💼</button>
-                        <button type="button" class="icon-preset-btn" data-icon="🎮">🎮</button>
-                        <button type="button" class="icon-preset-btn" data-icon="☁️">☁️</button>
-                        <button type="button" class="icon-preset-btn" data-icon="💻">💻</button>
-                        <button type="button" class="icon-preset-btn" data-icon="🛒">🛒</button>
-                        <button type="button" class="icon-preset-btn" data-icon="📱">📱</button>
+                        inputmode="url"
+                        maxlength="500"
+                        placeholder="https://exemple.com"
+                        autocomplete="off">
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="add-totp">Clé 2FA <span class="form-label-optional">(facultatif, chiffré)</span></label>
+                    <input
+                        id="add-totp"
+                        class="form-input form-input-mono"
+                        type="text"
+                        maxlength="600"
+                        placeholder="Clé de configuration ou lien otpauth://"
+                        autocomplete="off"
+                        autocapitalize="off"
+                        spellcheck="false"
+                        data-clear-on-close>
+                    <small class="form-help">Collez la clé affichée par le site quand vous activez la validation en deux étapes (« saisir la clé manuellement »). VaultBridge affichera alors le code à 6 chiffres.</small>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="add-notes">Notes <span class="form-label-optional">(facultatif, chiffré)</span></label>
+                    <textarea
+                        id="add-notes"
+                        class="form-input form-textarea"
+                        rows="3"
+                        maxlength="4000"
+                        placeholder="Codes de secours, question secrète, remarques…"></textarea>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="add-icon">Icône</label>
+                    <div class="icon-picker-row">
+                        <input
+                            id="add-icon"
+                            class="form-input icon-input"
+                            type="text"
+                            maxlength="8"
+                            value="🔐"
+                            aria-label="Icône personnalisée">
+
+                        <div class="icon-preset-row">
+                            <button type="button" class="icon-preset-btn selected" data-icon="🔐" aria-label="Cadenas">🔐</button>
+                            <button type="button" class="icon-preset-btn" data-icon="🌐" aria-label="Web">🌐</button>
+                            <button type="button" class="icon-preset-btn" data-icon="📧" aria-label="Email">📧</button>
+                            <button type="button" class="icon-preset-btn" data-icon="💳" aria-label="Banque">💳</button>
+                            <button type="button" class="icon-preset-btn" data-icon="💼" aria-label="Travail">💼</button>
+                            <button type="button" class="icon-preset-btn" data-icon="🎮" aria-label="Jeux">🎮</button>
+                            <button type="button" class="icon-preset-btn" data-icon="☁️" aria-label="Cloud">☁️</button>
+                            <button type="button" class="icon-preset-btn" data-icon="💻" aria-label="Développement">💻</button>
+                            <button type="button" class="icon-preset-btn" data-icon="🛒" aria-label="Achats">🛒</button>
+                            <button type="button" class="icon-preset-btn" data-icon="📱" aria-label="Mobile">📱</button>
+                        </div>
                     </div>
                 </div>
 
+                <div class="form-feedback" id="add-message" role="alert"></div>
+
                 <div class="modal-footer">
-                    <button type="button" class="secondary-btn" onclick="document.getElementById('add-modal').classList.remove('active')">
-                        Annuler
-                    </button>
-                    <button type="submit" class="primary-btn">
-                        Enregistrer dans le coffre
-                    </button>
+                    <button type="button" class="secondary-btn" data-close-modal>Annuler</button>
+                    <button type="submit" class="primary-btn">Enregistrer dans le coffre</button>
                 </div>
             </form>
         </div>
     </div>
 
     <!-- =====================================================
-         MODAL : GÉNÉRATEUR AVANCÉ DE MOTS DE PASSE
+         MODAL : GÉNÉRATEUR DE MOTS DE PASSE
     ====================================================== -->
-    <div class="modal-overlay" id="generator-modal">
-        <div class="modal-dialog">
+    <div class="modal-overlay modal-overlay-top" id="generator-modal" aria-hidden="true">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="generator-modal-title">
             <div class="modal-header">
-                <h3>⚡ Générateur de mots de passe sécurisés</h3>
-                <button type="button" class="modal-close-btn" id="close-generator-modal">✕</button>
+                <h3 id="generator-modal-title">⚡ Générateur de mots de passe</h3>
+                <button type="button" class="modal-close-btn" data-close-modal aria-label="Fermer">✕</button>
             </div>
 
             <div class="generator-output-card">
-                <div class="gen-password-display" id="gen-output-text">••••••••••••••••••••</div>
+                <div class="gen-password-display" id="gen-output-text" aria-live="polite">••••••••••••••••••••</div>
                 <div class="gen-actions-row">
-                    <span id="gen-entropy-badge" class="strength-tag fort">128 bits • Fort</span>
-                    <div style="display:flex;gap:8px;">
+                    <span id="gen-entropy-badge" class="strength-tag fort">— bits</span>
+                    <div class="gen-buttons">
                         <button type="button" class="icon-btn" id="gen-regenerate-btn" title="Générer à nouveau">
                             🔄 Nouveau
                         </button>
-                        <button type="button" class="primary-btn" id="gen-copy-btn" style="padding:6px 14px;font-size:0.82rem;">
+                        <button type="button" class="icon-btn" id="gen-copy-btn">
                             ⧉ Copier
                         </button>
                     </div>
@@ -589,7 +690,7 @@
 
             <div class="generator-slider-box">
                 <div class="slider-label-row">
-                    <span class="form-label" style="margin-bottom:0">Longueur du mot de passe</span>
+                    <label class="form-label form-label-inline" for="gen-length-slider">Longueur du mot de passe</label>
                     <span class="len-badge" id="gen-length-val">20</span>
                 </div>
                 <input type="range" id="gen-length-slider" min="8" max="64" value="20">
@@ -612,29 +713,185 @@
                     <input type="checkbox" class="generator-checkbox" id="gen-opt-symbols" checked>
                     <span>Symboles (!@#$%)</span>
                 </label>
-                <label class="checkbox-label" style="grid-column: 1 / -1;">
+                <label class="checkbox-label checkbox-label-full">
                     <input type="checkbox" class="generator-checkbox" id="gen-opt-ambiguous">
-                    <span>Exclure caractères similaires (1, l, I, 0, O)</span>
+                    <span>Exclure les caractères similaires (1, l, I, 0, O)</span>
                 </label>
             </div>
 
             <div class="modal-footer">
-                <button type="button" class="secondary-btn" onclick="document.getElementById('generator-modal').classList.remove('active')">
-                    Fermer
-                </button>
+                <button type="button" class="secondary-btn" data-close-modal>Fermer</button>
+                <button type="button" class="primary-btn" id="gen-use-btn" hidden>Utiliser ce mot de passe</button>
             </div>
         </div>
     </div>
 
     <!-- =====================================================
-         MODAL : ÉCRAN DE VERROUILLAGE / AUTO-LOCK
+         MODAL : MON COMPTE
     ====================================================== -->
-    <div class="modal-overlay" id="lock-modal" style="z-index: 990;">
-        <div class="modal-dialog" style="text-align: center;">
-            <div style="font-size: 3rem; margin-bottom: 12px; color: var(--accent-cyan);">🔒</div>
-            <h3 style="margin-bottom: 8px;">Coffre verrouillé</h3>
-            <p style="color:var(--text-muted); font-size: 0.9rem; margin-bottom: 22px;">
-                Votre coffre a été verrouillé pour protéger vos données. Saisissez votre mot de passe maître pour restaurer la clé locale en mémoire.
+    <div class="modal-overlay" id="account-modal" aria-hidden="true">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+            <div class="modal-header">
+                <h3 id="account-modal-title">Mon compte</h3>
+                <button type="button" class="modal-close-btn" data-close-modal aria-label="Fermer">✕</button>
+            </div>
+
+            <div class="account-identity">
+                <span class="user-avatar user-avatar-large" data-user-initial>U</span>
+                <div>
+                    <strong data-user-name>Utilisateur</strong>
+                    <small data-user-email>user@domain.com</small>
+                </div>
+            </div>
+
+            <dl class="account-facts">
+                <div>
+                    <dt>Membre depuis</dt>
+                    <dd id="account-since">—</dd>
+                </div>
+                <div>
+                    <dt>Dérivation de la clé du coffre</dt>
+                    <dd id="account-kdf">—</dd>
+                </div>
+            </dl>
+
+            <p class="account-hint" id="account-kdf-hint" hidden>
+                Votre coffre a été créé avec un ancien réglage. Changer de mot de passe maître le rechiffre avec une dérivation de clé renforcée.
+            </p>
+
+            <div class="account-actions">
+                <button type="button" class="secondary-btn" id="open-change-password">🔑 Changer le mot de passe maître</button>
+                <button type="button" class="secondary-btn" data-action="lock">🔒 Verrouiller le coffre</button>
+                <button type="button" class="secondary-btn" data-action="logout">⏻ Se déconnecter</button>
+                <button type="button" class="danger-btn" id="open-delete-account-modal">Supprimer mon compte…</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- =====================================================
+         MODAL : CHANGEMENT DU MOT DE PASSE MAÎTRE
+    ====================================================== -->
+    <div class="modal-overlay" id="password-modal" aria-hidden="true">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="password-modal-title">
+            <div class="modal-header">
+                <h3 id="password-modal-title">Changer le mot de passe maître</h3>
+                <button type="button" class="modal-close-btn" data-close-modal aria-label="Fermer">✕</button>
+            </div>
+
+            <p class="modal-intro">
+                Tout votre coffre est rechiffré dans ce navigateur avec la nouvelle clé, puis enregistré en une seule opération. Vos autres sessions seront déconnectées.
+            </p>
+
+            <form id="password-form">
+                <div class="form-group">
+                    <label class="form-label" for="pw-current">Mot de passe maître actuel</label>
+                    <div class="form-input-wrap">
+                        <input id="pw-current" class="form-input" type="password" autocomplete="current-password" required>
+                        <button type="button" class="toggle-password-btn" data-target="pw-current" aria-label="Afficher ou masquer le mot de passe" aria-pressed="false">👁</button>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="pw-new">Nouveau mot de passe maître</label>
+                    <div class="form-input-wrap">
+                        <input id="pw-new" class="form-input" type="password" minlength="8" maxlength="128" autocomplete="new-password" required>
+                        <button type="button" class="toggle-password-btn" data-target="pw-new" aria-label="Afficher ou masquer le mot de passe" aria-pressed="false">👁</button>
+                    </div>
+                    <div class="strength-meter-wrap">
+                        <div class="strength-bar-track">
+                            <div class="strength-segment" id="pw-seg-1"></div>
+                            <div class="strength-segment" id="pw-seg-2"></div>
+                            <div class="strength-segment" id="pw-seg-3"></div>
+                            <div class="strength-segment" id="pw-seg-4"></div>
+                        </div>
+                        <div class="strength-label-row">
+                            <span>Robustesse</span>
+                            <span id="pw-strength-label" class="strength-label-value">Entrez un mot de passe</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="pw-confirm">Confirmation</label>
+                    <div class="form-input-wrap">
+                        <input id="pw-confirm" class="form-input" type="password" minlength="8" maxlength="128" autocomplete="new-password" required>
+                    </div>
+                </div>
+
+                <div class="form-feedback" id="pw-message" role="alert"></div>
+
+                <div class="modal-footer">
+                    <button type="button" class="secondary-btn" data-close-modal>Annuler</button>
+                    <button type="submit" class="primary-btn" id="pw-submit">Changer et rechiffrer</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- =====================================================
+         MODAL : SUPPRESSION DÉFINITIVE DE COMPTE
+    ====================================================== -->
+    <div class="modal-overlay" id="delete-account-modal" aria-hidden="true">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-account-title">
+            <div class="modal-header danger">
+                <h3 id="delete-account-title">Supprimer définitivement mon compte</h3>
+                <button type="button" class="modal-close-btn" data-close-modal aria-label="Fermer">✕</button>
+            </div>
+
+            <p class="modal-intro">
+                Cette action est <strong class="text-danger">irréversible</strong>. Tous les accès enregistrés dans votre coffre seront immédiatement supprimés de la base de données.
+            </p>
+
+            <form id="delete-account-form">
+                <div class="form-group">
+                    <label class="form-label" for="delete-account-password">Confirmez avec votre mot de passe maître</label>
+                    <div class="form-input-wrap">
+                        <input
+                            id="delete-account-password"
+                            class="form-input"
+                            type="password"
+                            placeholder="Votre mot de passe maître"
+                            autocomplete="current-password"
+                            required>
+                    </div>
+                </div>
+
+                <div class="form-feedback" id="delete-account-message" role="alert"></div>
+
+                <div class="modal-footer">
+                    <button type="button" class="secondary-btn" data-close-modal>Annuler</button>
+                    <button type="submit" class="danger-solid-btn" id="confirm-delete-account">Supprimer définitivement</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- =====================================================
+         MODAL : CONFIRMATION GÉNÉRIQUE
+    ====================================================== -->
+    <div class="modal-overlay modal-overlay-top" id="confirm-modal" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-narrow" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+            <div class="modal-header danger">
+                <h3 id="confirm-title">Confirmer</h3>
+            </div>
+            <p class="modal-intro" id="confirm-message"></p>
+            <div class="modal-footer">
+                <button type="button" class="secondary-btn" id="confirm-cancel">Annuler</button>
+                <button type="button" class="danger-solid-btn" id="confirm-ok">Confirmer</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- =====================================================
+         ÉCRAN DE VERROUILLAGE
+    ====================================================== -->
+    <div class="modal-overlay modal-overlay-lock" id="lock-modal" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-narrow lock-dialog" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+            <div class="lock-icon" aria-hidden="true">🔒</div>
+            <h3 id="lock-title">Coffre verrouillé</h3>
+            <p class="lock-user" id="lock-user"></p>
+            <p class="modal-intro">
+                La clé de déchiffrement a été effacée de la mémoire. Saisissez votre mot de passe maître pour la reconstruire.
             </p>
 
             <form id="unlock-form">
@@ -645,58 +902,26 @@
                             class="form-input"
                             type="password"
                             placeholder="Votre mot de passe maître"
+                            aria-label="Mot de passe maître"
+                            autocomplete="current-password"
                             required>
+                        <button type="button" class="toggle-password-btn" data-target="lock-password" aria-label="Afficher ou masquer le mot de passe" aria-pressed="false">👁</button>
                     </div>
                 </div>
 
-                <button type="submit" class="primary-btn" id="unlock-submit" style="width:100%;margin-top:10px;">
-                    Déverrouiller →
-                </button>
+                <div class="form-feedback" id="lock-message" role="alert"></div>
+
+                <button type="submit" class="primary-btn lock-submit" id="unlock-submit">Déverrouiller →</button>
             </form>
-        </div>
-    </div>
 
-    <!-- =====================================================
-         MODAL : SUPPRESSION DÉFINITIVE DE COMPTE
-    ====================================================== -->
-    <div class="modal-overlay" id="delete-account-modal">
-        <div class="modal-dialog">
-            <div class="modal-header danger">
-                <h3>Supprimer définitivement mon compte</h3>
-                <button type="button" class="modal-close-btn" id="close-delete-account-modal">✕</button>
-            </div>
-
-            <p style="color:var(--text-muted);font-size:0.9rem;line-height:1.6;margin-bottom:18px;">
-                Cette action est <strong style="color:var(--state-danger)">irréversible</strong>. Toutes les entrées enregistrées dans votre coffre ainsi que vos clés chiffrées seront immédiatement supprimées de la base de données.
-            </p>
-
-            <div class="form-group">
-                <label class="form-label" for="delete-account-password">Confirmez avec votre mot de passe maître</label>
-                <div class="form-input-wrap">
-                    <input
-                        id="delete-account-password"
-                        class="form-input"
-                        type="password"
-                        placeholder="Votre mot de passe maître"
-                        required>
-                </div>
-            </div>
-
-            <div class="modal-footer">
-                <button type="button" class="secondary-btn" id="cancel-delete-btn" onclick="document.getElementById('delete-account-modal').classList.remove('active')">
-                    Annuler
-                </button>
-                <button type="button" class="danger-solid-btn" id="confirm-delete-account">
-                    Supprimer définitivement
-                </button>
-            </div>
+            <button type="button" class="lock-logout-link" data-action="logout">Se déconnecter</button>
         </div>
     </div>
 
     <!-- Notification Toast -->
-    <div id="toast" role="alert" aria-live="polite"></div>
+    <div id="toast" role="status" aria-live="polite"></div>
 
     <!-- Script applicatif -->
-    <script src="/app.js"></script>
+    <script src="/app.js" defer></script>
 </body>
 </html>

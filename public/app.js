@@ -1,46 +1,60 @@
 /**
  * VaultBridge — app.js
  * ------------------------------------------------------------
- * Client application for VaultBridge:
- * - End-to-end client-side encryption (Web Crypto PBKDF2 + AES-256-GCM)
- * - In-memory key management (never written to disk, localStorage, or cookies)
- * - Clipboard auto-clearing after 30 seconds for credential protection
- * - Automatic inactivity lock after 15 minutes
- * - Complete zero-residue DOM sanitization upon logout or lock
- * - Real-time password health & reuse audit
- * - Interactive 3D Three.js digital vault visualization
+ * Application cliente de VaultBridge.
+ *
+ * Modèle de sécurité :
+ * - Le mot de passe maître ne quitte jamais le navigateur. On en dérive
+ *   (PBKDF2-SHA256) deux secrets indépendants :
+ *     · authKey  → envoyée au serveur pour prouver l'identité ;
+ *     · vaultKey → clé AES-256-GCM non extractible, gardée en mémoire.
+ * - Mot de passe, URL, notes et clé 2FA de chaque accès sont chiffrés ici.
+ * - Les codes de validation 2FA (TOTP) sont calculés dans le navigateur.
+ * - Rien n'est écrit dans localStorage, sessionStorage ou les cookies.
+ * - Presse-papier nettoyé après 30 s, verrouillage après 15 min
+ *   d'inactivité, effacement du DOM au verrouillage / à la déconnexion.
  */
 
 (function () {
     "use strict";
 
     /* =========================================================
-       STATE MANAGEMENT (KEPT IN MEMORY ONLY)
+       ÉTAT (EN MÉMOIRE UNIQUEMENT)
     ========================================================= */
     const API_BASE = "";
+    const AUTH_KDF_ITERATIONS = 600000;
+    const AUTH_SALT_PREFIX = "vaultbridge-auth-v2|";
+    const LEGACY_VAULT_ITERATIONS = 150000;
+    const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
+    const CLIPBOARD_CLEAR_MS = 30 * 1000;
+
     let authToken = null;
     let currentUser = null;
     let vaultSalt = null;
-    let vaultKey = null;      // CryptoKey (extractable: false)
-    let vaultData = [];       // Array of decrypted objects in memory
+    let vaultIterations = LEGACY_VAULT_ITERATIONS;
+    let vaultKey = null;          // CryptoKey (extractable: false)
+    let vaultData = [];           // entrées déchiffrées, en mémoire
     let selectedVaultId = null;
-    let activeFilter = "all"; // 'all' | 'strong' | 'weak' | 'reused'
+    let activeFilter = "all";     // all | favorites | strong | weak | reused
+    let sortMode = "name";        // name | recent | oldest
     let editingEntryId = null;
+    let isLocked = false;
 
     let captchaEnabledOnServer = false;
+    let serverKdfIterations = 600000;
     let turnstileSiteKey = "0x4AAAAAAEvLrQJ9GrveT-pT";
     let loginCaptchaRequired = false;
     let loginWidgetId = null;
     let registerWidgetId = null;
 
-    // Security auto-lock (15 minutes = 900 seconds)
-    const INACTIVITY_TIMEOUT_SEC = 15 * 60;
-    let secondsUntilLock = INACTIVITY_TIMEOUT_SEC;
+    let lockDeadline = 0;
     let inactivityInterval = null;
     let clipboardClearTimeout = null;
 
+    const $ = (id) => document.getElementById(id);
+
     /* =========================================================
-       API CLIENT WITH ERROR HANDLING
+       CLIENT API
     ========================================================= */
     async function apiFetch(path, options = {}) {
         const headers = {
@@ -48,14 +62,19 @@
             ...(options.headers || {})
         };
 
+        const hadSession = Boolean(authToken);
         if (authToken) {
             headers.Authorization = "Bearer " + authToken;
         }
 
-        const response = await fetch(API_BASE + path, {
-            ...options,
-            headers
-        });
+        let response;
+        try {
+            response = await fetch(API_BASE + path, { ...options, headers });
+        } catch {
+            const err = new Error("Serveur injoignable. Vérifiez votre connexion.");
+            err.status = 0;
+            throw err;
+        }
 
         let body = null;
         try {
@@ -70,44 +89,209 @@
             );
             err.status = response.status;
             err.data = body;
+
+            // Jeton expiré ou révoqué pendant la session : retour propre
+            // à l'écran de connexion plutôt qu'une série d'erreurs.
+            if (response.status === 401 && hadSession) {
+                handleSessionExpired(err.message);
+            }
+
             throw err;
         }
 
         return body;
     }
 
+    function handleSessionExpired(reason) {
+        if (!authToken) return;
+        logout({ silent: true });
+        authMessage.textContent = (reason || "Session expirée.") + " Reconnectez-vous.";
+    }
+
     /* =========================================================
-       SECURITY: INACTIVITY AUTO-LOCK SYSTEM
+       UTILITAIRES
+    ========================================================= */
+    function escapeHtml(value) {
+        if (value === null || value === undefined) return "";
+        return String(value)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#039;");
+    }
+
+    function formatDate(value) {
+        const date = new Date(value);
+        if (!value || Number.isNaN(date.getTime())) return "—";
+        return date.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" });
+    }
+
+    function formatRelative(value) {
+        const date = new Date(value);
+        if (!value || Number.isNaN(date.getTime())) return "—";
+        const days = Math.floor((Date.now() - date.getTime()) / 86400000);
+        if (days <= 0) return "aujourd'hui";
+        if (days === 1) return "hier";
+        if (days < 30) return `il y a ${days} jours`;
+        if (days < 365) return `il y a ${Math.floor(days / 30)} mois`;
+        const years = Math.floor(days / 365);
+        return `il y a ${years} an${years > 1 ? "s" : ""}`;
+    }
+
+    /** Retourne une URL http(s) sûre, ou null si la valeur n'en est pas une. */
+    function normalizeUrl(raw) {
+        const value = String(raw || "").trim();
+        if (!value) return null;
+        const candidate = /^[a-z][a-z0-9+.-]*:/i.test(value) ? value : "https://" + value;
+        try {
+            const url = new URL(candidate);
+            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+            if (!url.hostname.includes(".") && url.hostname !== "localhost") return null;
+            return url.href;
+        } catch {
+            return null;
+        }
+    }
+
+    /* =========================================================
+       NOTIFICATIONS (TOAST)
+    ========================================================= */
+    let toastTimer = null;
+    function showToast(message, type = "success") {
+        const toast = $("toast");
+        if (!toast) return;
+
+        const icon = type === "error" ? "✕" : type === "warning" ? "⚠️" : "✓";
+
+        toast.innerHTML = `<span aria-hidden="true">${icon}</span><span>${escapeHtml(message)}</span>`;
+        toast.className = "";
+        if (type === "error") toast.classList.add("error");
+        if (type === "warning") toast.classList.add("warning");
+        toast.classList.add("show");
+
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.remove("show"), type === "error" ? 4800 : 3200);
+    }
+
+    /* =========================================================
+       FENÊTRES MODALES
+    ========================================================= */
+    const modalReturnFocus = new Map();
+
+    function openModal(id, focusSelector) {
+        const modal = $(id);
+        if (!modal) return;
+        modalReturnFocus.set(id, document.activeElement);
+        modal.classList.add("active");
+        modal.setAttribute("aria-hidden", "false");
+
+        const target =
+            (focusSelector && modal.querySelector(focusSelector)) ||
+            modal.querySelector("input:not([type=hidden]):not([type=checkbox]):not([type=range]), textarea, select") ||
+            modal.querySelector("button");
+        // Laisse la transition d'ouverture démarrer avant de déplacer le focus
+        if (target) setTimeout(() => target.focus(), 60);
+    }
+
+    function closeModal(id) {
+        const modal = $(id);
+        if (!modal || !modal.classList.contains("active")) return;
+        modal.classList.remove("active");
+        modal.setAttribute("aria-hidden", "true");
+
+        // Ne laisse aucun secret dans un champ de formulaire masqué
+        modal.querySelectorAll('input[type="password"], input[data-secret]').forEach(input => {
+            input.value = "";
+            input.type = "password";
+        });
+        modal.querySelectorAll(".toggle-password-btn").forEach(resetToggleButton);
+        modal.querySelectorAll("[data-clear-on-close]").forEach(input => { input.value = ""; });
+
+        const previous = modalReturnFocus.get(id);
+        modalReturnFocus.delete(id);
+        if (previous && document.contains(previous) && typeof previous.focus === "function") {
+            previous.focus();
+        }
+    }
+
+    // Boutons « Annuler / Fermer / ✕ »
+    document.querySelectorAll("[data-close-modal]").forEach(button => {
+        button.addEventListener("click", () => {
+            const overlay = button.closest(".modal-overlay");
+            if (overlay) closeModal(overlay.id);
+        });
+    });
+
+    // Clic sur le fond assombri (sauf écran de verrouillage)
+    document.querySelectorAll(".modal-overlay").forEach(overlay => {
+        overlay.addEventListener("mousedown", event => {
+            if (event.target === overlay && overlay.id !== "lock-modal") {
+                closeModal(overlay.id);
+            }
+        });
+    });
+
+    /* Boîte de confirmation (remplace window.confirm) */
+    let confirmResolver = null;
+
+    function confirmDialog({ title, message, confirmLabel = "Confirmer" }) {
+        $("confirm-title").textContent = title;
+        $("confirm-message").textContent = message;
+        $("confirm-ok").textContent = confirmLabel;
+        openModal("confirm-modal", "#confirm-cancel");
+        return new Promise(resolve => {
+            confirmResolver = resolve;
+        });
+    }
+
+    function settleConfirm(result) {
+        closeModal("confirm-modal");
+        if (confirmResolver) {
+            confirmResolver(result);
+            confirmResolver = null;
+        }
+    }
+
+    $("confirm-ok").addEventListener("click", () => settleConfirm(true));
+    $("confirm-cancel").addEventListener("click", () => settleConfirm(false));
+    $("confirm-modal").addEventListener("mousedown", event => {
+        if (event.target === $("confirm-modal")) settleConfirm(false);
+    });
+
+    /* =========================================================
+       VERROUILLAGE AUTOMATIQUE (INACTIVITÉ)
+       Basé sur une échéance horodatée : reste exact même si le
+       navigateur ralentit les minuteries d'un onglet en arrière-plan.
     ========================================================= */
     function resetInactivityTimer() {
-        secondsUntilLock = INACTIVITY_TIMEOUT_SEC;
-        updateInactivityDisplay();
+        if (!authToken || isLocked) return;
+        lockDeadline = Date.now() + INACTIVITY_TIMEOUT_MS;
     }
 
     function updateInactivityDisplay() {
-        const el = document.getElementById("inactivity-timer");
+        const el = $("inactivity-timer");
         if (!el) return;
-        const mins = Math.floor(secondsUntilLock / 60);
-        const secs = secondsUntilLock % 60;
+        const remaining = Math.max(0, Math.ceil((lockDeadline - Date.now()) / 1000));
+        const mins = Math.floor(remaining / 60);
+        const secs = remaining % 60;
         el.textContent = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    }
+
+    function checkInactivity() {
+        if (!authToken || isLocked) return;
+        if (Date.now() >= lockDeadline) {
+            lockVault("Coffre verrouillé après 15 minutes d'inactivité");
+        } else {
+            updateInactivityDisplay();
+        }
     }
 
     function startInactivityMonitor() {
         stopInactivityMonitor();
-        resetInactivityTimer();
-        inactivityInterval = setInterval(() => {
-            if (!authToken) return;
-            secondsUntilLock--;
-            updateInactivityDisplay();
-
-            if (secondsUntilLock <= 0) {
-                lockVaultDueToInactivity();
-            }
-        }, 1000);
-
-        // Activity listeners
-        const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
-        events.forEach(ev => window.addEventListener(ev, resetInactivityTimer, { passive: true }));
+        lockDeadline = Date.now() + INACTIVITY_TIMEOUT_MS;
+        updateInactivityDisplay();
+        inactivityInterval = setInterval(checkInactivity, 1000);
     }
 
     function stopInactivityMonitor() {
@@ -117,95 +301,131 @@
         }
     }
 
-    function lockVaultDueToInactivity() {
-        if (!authToken) return;
-        // Purge decrypted keys from memory
+    // Écouteurs posés UNE seule fois (et non à chaque déverrouillage)
+    ["mousemove", "mousedown", "keydown", "touchstart", "scroll"].forEach(eventName => {
+        window.addEventListener(eventName, resetInactivityTimer, { passive: true, capture: true });
+    });
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) checkInactivity();
+    });
+
+    function lockVault(reason) {
+        if (!authToken || isLocked) return;
+        isLocked = true;
+        stopInactivityMonitor();
+
+        // Purge de la clé et des données déchiffrées
         vaultKey = null;
         vaultData = [];
         selectedVaultId = null;
+        editingEntryId = null;
 
-        // Wipe sensitive DOM nodes
+        if (confirmResolver) settleConfirm(false);
+        document.querySelectorAll(".modal-overlay.active").forEach(m => closeModal(m.id));
         wipeSensitiveDOM();
 
-        // Show lock screen modal
-        const lockModal = document.getElementById("lock-modal");
-        if (lockModal) {
-            document.getElementById("lock-password").value = "";
-            lockModal.classList.add("active");
-            document.getElementById("lock-password").focus();
-        }
-        showToast("🔒 Coffre verrouillé par mesure d'inactivité", "warning");
+        // L'application derrière l'écran de verrouillage n'est plus
+        // atteignable au clavier.
+        appContainer.inert = true;
+
+        $("lock-message").textContent = "";
+        $("lock-user").textContent = currentUser ? currentUser.email : "";
+        openModal("lock-modal", "#lock-password");
+        showToast(reason || "Coffre verrouillé", "warning");
     }
 
     /* =========================================================
-       SECURITY: CLIPBOARD AUTO-CLEAR (30 SECONDS)
+       PRESSE-PAPIER AVEC NETTOYAGE AUTOMATIQUE
     ========================================================= */
-    function copyToClipboardSecure(text, successMsg = "✓ Copié dans le presse-papier") {
+    function writeClipboard(value) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(value);
+        }
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok ? Promise.resolve() : Promise.reject(new Error("execCommand failed"));
+    }
+
+    function clearClipboardNow(announce) {
+        if (clipboardClearTimeout) {
+            clearTimeout(clipboardClearTimeout);
+            clipboardClearTimeout = null;
+        }
+        return writeClipboard("")
+            .then(() => {
+                if (announce) showToast("Presse-papier nettoyé automatiquement", "warning");
+            })
+            .catch(() => { /* onglet sans focus : le navigateur refuse l'écriture */ });
+    }
+
+    function copyToClipboardSecure(text, successMsg = "Copié dans le presse-papier", sensitive = true) {
         if (!text) return;
 
-        const performCopy = (val) => {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                return navigator.clipboard.writeText(val);
-            } else {
-                const ta = document.createElement("textarea");
-                ta.value = val;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                const ok = document.execCommand("copy");
-                document.body.removeChild(ta);
-                return ok ? Promise.resolve() : Promise.reject(new Error("execCommand failed"));
-            }
-        };
-
-        performCopy(text)
+        writeClipboard(text)
             .then(() => {
                 showToast(successMsg);
-
-                // Schedule auto-clear in 30 seconds
                 if (clipboardClearTimeout) clearTimeout(clipboardClearTimeout);
-                clipboardClearTimeout = setTimeout(() => {
-                    performCopy("").then(() => {
-                        showToast("🛡️ Presse-papier nettoyé automatiquement", "warning");
-                    }).catch(() => {});
-                }, 30000);
+                clipboardClearTimeout = null;
+                if (sensitive) {
+                    clipboardClearTimeout = setTimeout(() => clearClipboardNow(true), CLIPBOARD_CLEAR_MS);
+                }
             })
-            .catch(() => {
-                showToast("Échec de la copie", "error");
-            });
+            .catch(() => showToast("Échec de la copie", "error"));
     }
 
     /* =========================================================
-       SECURITY: ZERO-RESIDUE DOM & MEMORY WIPING
+       EFFACEMENT DU DOM
     ========================================================= */
+    const EMPTY_DETAIL_HTML = `
+        <div class="empty-state-view">
+            <div class="empty-state-icon" aria-hidden="true">◈</div>
+            <h3>Aucun accès sélectionné</h3>
+            <p>Choisissez un compte dans la liste pour afficher ses identifiants.</p>
+        </div>
+    `;
+
     function wipeSensitiveDOM() {
-        const vaultItems = document.getElementById("vault-items");
+        stopTotpTicker();
+        const vaultItems = $("vault-items");
         if (vaultItems) vaultItems.innerHTML = "";
 
-        const vaultDetail = document.getElementById("vault-detail");
-        if (vaultDetail) {
-            vaultDetail.innerHTML = `
-                <div class="empty-state-view">
-                    <div class="empty-state-icon">◈</div>
-                    <h3>Coffre verrouillé ou vide</h3>
-                    <p>Déverrouillez votre coffre pour consulter vos accès.</p>
-                </div>
-            `;
-        }
+        const vaultDetail = $("vault-detail");
+        if (vaultDetail) vaultDetail.innerHTML = EMPTY_DETAIL_HTML;
 
-        const searchInput = document.getElementById("search");
-        if (searchInput) searchInput.value = "";
-
-        // Clear all form password fields
-        document.querySelectorAll('input[type="password"]').forEach(input => {
-            input.value = "";
+        ["dashboard-weak-list", "dashboard-reused-list", "home-recent-list"].forEach(id => {
+            const el = $(id);
+            if (el) el.innerHTML = "";
         });
+
+        const search = $("search");
+        if (search) search.value = "";
+        const searchClear = $("search-clear");
+        if (searchClear) searchClear.classList.remove("visible");
+
+        const genOutput = $("gen-output-text");
+        if (genOutput) genOutput.textContent = "••••••••••••••••••••";
+
+        ["add-form", "password-form", "unlock-form"].forEach(id => {
+            const form = $(id);
+            if (form) form.reset();
+        });
+
+        document.querySelectorAll('input[type="password"], input[data-secret]').forEach(input => {
+            input.value = "";
+            input.type = "password";
+        });
+        document.querySelectorAll(".toggle-password-btn").forEach(resetToggleButton);
     }
 
     /* =========================================================
-       CLIENT-SIDE ENCRYPTION (Web Crypto API)
-       PBKDF2 (150,000 iter, SHA-256) -> AES-256-GCM
+       CHIFFREMENT CÔTÉ NAVIGATEUR (Web Crypto)
     ========================================================= */
     function bufToB64(buf) {
         const bytes = new Uint8Array(buf);
@@ -225,59 +445,268 @@
         return bytes.buffer;
     }
 
-    async function deriveVaultKey(password, saltB64) {
-        const baseKey = await crypto.subtle.importKey(
+    function importPasswordKey(password, usages) {
+        return crypto.subtle.importKey(
             "raw",
             new TextEncoder().encode(password),
             "PBKDF2",
             false,
-            ["deriveKey"]
+            usages
         );
+    }
 
+    /**
+     * Clé d'authentification envoyée au serveur à la place du mot de
+     * passe maître. Sel = email : chaque compte a sa propre dérivation,
+     * et le sel est connu avant même que le compte existe.
+     */
+    async function deriveAuthKey(password, email) {
+        const baseKey = await importPasswordKey(password, ["deriveBits"]);
+        const bits = await crypto.subtle.deriveBits(
+            {
+                name: "PBKDF2",
+                salt: new TextEncoder().encode(AUTH_SALT_PREFIX + String(email).trim().toLowerCase()),
+                iterations: AUTH_KDF_ITERATIONS,
+                hash: "SHA-256"
+            },
+            baseKey,
+            256
+        );
+        return bufToB64(bits);
+    }
+
+    /** Clé AES-256-GCM du coffre — ne quitte jamais la mémoire du navigateur. */
+    async function deriveVaultKey(password, saltB64, iterations) {
+        const baseKey = await importPasswordKey(password, ["deriveKey"]);
         return crypto.subtle.deriveKey(
             {
                 name: "PBKDF2",
                 salt: b64ToBuf(saltB64),
-                iterations: 150000,
+                iterations: iterations || LEGACY_VAULT_ITERATIONS,
                 hash: "SHA-256"
             },
             baseKey,
             { name: "AES-GCM", length: 256 },
-            false, // Key is non-extractable from JS memory
+            false,
             ["encrypt", "decrypt"]
         );
     }
 
-    async function encryptForVault(plaintext) {
+    async function encryptString(plaintext, key) {
         const iv = crypto.getRandomValues(new Uint8Array(12));
         const cipherBuf = await crypto.subtle.encrypt(
             { name: "AES-GCM", iv },
-            vaultKey,
+            key,
             new TextEncoder().encode(plaintext)
         );
-
-        return {
-            passwordCipher: bufToB64(cipherBuf),
-            iv: bufToB64(iv.buffer)
-        };
+        return { cipher: bufToB64(cipherBuf), iv: bufToB64(iv.buffer) };
     }
 
-    async function decryptFromVault(cipherB64, ivB64) {
+    async function decryptString(cipherB64, ivB64, key) {
         const plainBuf = await crypto.subtle.decrypt(
             { name: "AES-GCM", iv: b64ToBuf(ivB64) },
-            vaultKey,
+            key,
             b64ToBuf(cipherB64)
         );
-
         return new TextDecoder().decode(plainBuf);
     }
 
+    /** Chiffre le mot de passe + le bloc complémentaire (URL, notes, date). */
+    async function encryptEntrySecrets(entry, key) {
+        const pwd = await encryptString(entry.password, key);
+        const payload = { passwordCipher: pwd.cipher, iv: pwd.iv };
+
+        const extra = {};
+        if (entry.url) extra.url = entry.url;
+        if (entry.notes) extra.notes = entry.notes;
+        if (entry.pwdAt) extra.pwdAt = entry.pwdAt;
+        if (entry.totp) extra.totp = entry.totp;
+
+        if (Object.keys(extra).length > 0) {
+            const enc = await encryptString(JSON.stringify(extra), key);
+            payload.extraCipher = enc.cipher;
+            payload.extraIv = enc.iv;
+        }
+
+        return payload;
+    }
+
     /* =========================================================
-       PASSWORD ENTROPY & STRENGTH ANALYZER
+       CODES DE VALIDATION EN DEUX ÉTAPES (TOTP — RFC 6238)
+       La clé 2FA est chiffrée dans le coffre comme le mot de passe ;
+       le code est calculé ici (HMAC via Web Crypto), jamais côté serveur.
     ========================================================= */
-    function calculateEntropyAndStrength(password) {
+    const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const TOTP_ALGORITHMS = { SHA1: "SHA-1", SHA256: "SHA-256", SHA512: "SHA-512" };
+
+    function base32Decode(input) {
+        const clean = String(input || "").replace(/[\s-]/g, "").replace(/=+$/, "").toUpperCase();
+        if (!clean) return null;
+
+        const bytes = [];
+        let buffer = 0;
+        let bits = 0;
+        for (const char of clean) {
+            const value = BASE32_ALPHABET.indexOf(char);
+            if (value === -1) return null;
+            buffer = (buffer << 5) | value;
+            bits += 5;
+            if (bits >= 8) {
+                bits -= 8;
+                bytes.push((buffer >>> bits) & 0xff);
+            }
+        }
+        return bytes.length > 0 ? new Uint8Array(bytes) : null;
+    }
+
+    /** Valide une configuration TOTP ; retourne un objet propre ou null. */
+    function sanitizeTotp(config) {
+        if (!config || typeof config !== "object") return null;
+
+        const secret = String(config.secret || "").replace(/[\s-]/g, "").replace(/=+$/, "").toUpperCase();
+        const decoded = base32Decode(secret);
+        if (!decoded || decoded.length < 8) return null;
+
+        const digits = Number(config.digits) || 6;
+        const period = Number(config.period) || 30;
+        const algorithm = String(config.algorithm || "SHA1").toUpperCase().replace("-", "");
+
+        if (!Number.isInteger(digits) || digits < 6 || digits > 8) return null;
+        if (!Number.isInteger(period) || period < 15 || period > 120) return null;
+        if (!TOTP_ALGORITHMS[algorithm]) return null;
+
+        return { secret, digits, period, algorithm };
+    }
+
+    /** Accepte une clé base32 seule ou un lien otpauth://totp/... */
+    function parseTotpInput(raw) {
+        const value = String(raw || "").trim();
+        if (!value) return null;
+
+        if (/^otpauth:\/\//i.test(value)) {
+            try {
+                const url = new URL(value);
+                if (url.hostname.toLowerCase() !== "totp") return null;
+                return sanitizeTotp({
+                    secret: url.searchParams.get("secret"),
+                    digits: url.searchParams.get("digits") || 6,
+                    period: url.searchParams.get("period") || 30,
+                    algorithm: url.searchParams.get("algorithm") || "SHA1"
+                });
+            } catch {
+                return null;
+            }
+        }
+
+        return sanitizeTotp({ secret: value });
+    }
+
+    function totpToInputValue(totp) {
+        if (!totp) return "";
+        if (totp.digits === 6 && totp.period === 30 && totp.algorithm === "SHA1") return totp.secret;
+        return `otpauth://totp/VaultBridge?secret=${totp.secret}&digits=${totp.digits}&period=${totp.period}&algorithm=${totp.algorithm}`;
+    }
+
+    async function generateTotpCode(totp, counter) {
+        const message = new Uint8Array(8);
+        let rest = counter;
+        for (let i = 7; i >= 0; i--) {
+            message[i] = rest % 256;
+            rest = Math.floor(rest / 256);
+        }
+
+        const key = await crypto.subtle.importKey(
+            "raw",
+            base32Decode(totp.secret),
+            { name: "HMAC", hash: TOTP_ALGORITHMS[totp.algorithm] },
+            false,
+            ["sign"]
+        );
+        const hmac = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
+
+        // Troncature dynamique (RFC 4226)
+        const offset = hmac[hmac.length - 1] & 0x0f;
+        const binary =
+            ((hmac[offset] & 0x7f) * 0x1000000) +
+            (hmac[offset + 1] << 16) +
+            (hmac[offset + 2] << 8) +
+            hmac[offset + 3];
+
+        return String(binary % 10 ** totp.digits).padStart(totp.digits, "0");
+    }
+
+    let totpTicker = null;
+    let totpCurrentCode = "";
+
+    function stopTotpTicker() {
+        if (totpTicker) {
+            clearInterval(totpTicker);
+            totpTicker = null;
+        }
+        totpCurrentCode = "";
+    }
+
+    /** Affiche le code courant de l'entrée et le renouvelle à chaque période. */
+    function startTotpTicker(entry) {
+        stopTotpTicker();
+        if (!entry.totp) return;
+
+        const totp = entry.totp;
+        let shownCounter = -1;
+
+        const tick = async () => {
+            const codeEl = $("totp-code");
+            if (!codeEl || isLocked || selectedVaultId !== entry.id) {
+                stopTotpTicker();
+                return;
+            }
+
+            const seconds = Date.now() / 1000;
+            const counter = Math.floor(seconds / totp.period);
+            const remaining = Math.ceil(totp.period - (seconds % totp.period));
+
+            setText("totp-timer", `${remaining} s`);
+            const bar = $("totp-progress-bar");
+            if (bar) {
+                bar.style.width = `${(remaining / totp.period) * 100}%`;
+                bar.classList.toggle("ending", remaining <= 5);
+            }
+
+            if (counter !== shownCounter) {
+                shownCounter = counter;
+                try {
+                    const code = await generateTotpCode(totp, counter);
+                    if (!document.contains(codeEl)) return;
+                    totpCurrentCode = code;
+                    const half = Math.ceil(code.length / 2);
+                    codeEl.textContent = `${code.slice(0, half)} ${code.slice(half)}`;
+                } catch {
+                    totpCurrentCode = "";
+                    codeEl.textContent = "Clé 2FA invalide";
+                }
+            }
+        };
+
+        tick();
+        totpTicker = setInterval(tick, 1000);
+    }
+
+    /* =========================================================
+       ANALYSE DE ROBUSTESSE
+       Estimation volontairement prudente : les répétitions, les
+       suites (abc, 123) et les mots de passe courants sont pénalisés.
+    ========================================================= */
+    const COMMON_PASSWORDS = [
+        "password", "motdepasse", "azerty", "qwerty", "123456", "12345678", "123456789",
+        "111111", "000000", "abc123", "iloveyou", "admin", "welcome", "bienvenue",
+        "soleil", "doudou", "loulou", "chouchou", "letmein", "dragon", "football",
+        "monkey", "master", "superman", "marseille", "bonjour", "jetaime", "nicolas",
+        "camille", "secret", "passw0rd", "p@ssw0rd", "azertyuiop", "qwertyuiop"
+    ];
+
+    function analyzePassword(password) {
         if (!password || typeof password !== "string") {
-            return { score: 0, label: "faible", bits: 0 };
+            return { level: 0, label: "faible", bits: 0 };
         }
 
         let pool = 0;
@@ -286,41 +715,89 @@
         if (/[0-9]/.test(password)) pool += 10;
         if (/[^a-zA-Z0-9]/.test(password)) pool += 33;
 
-        const bits = Math.round(password.length * Math.log2(Math.max(2, pool)));
+        // Longueur « utile » : un caractère répété ou prévisible apporte peu
+        let effectiveLength = 0;
+        for (let i = 0; i < password.length; i++) {
+            const code = password.charCodeAt(i);
+            const prev = i > 0 ? password.charCodeAt(i - 1) : null;
+            const prev2 = i > 1 ? password.charCodeAt(i - 2) : null;
 
-        let score = 0;
-        if (password.length >= 8) score++;
-        if (password.length >= 12) score++;
-        if (password.length >= 16) score++;
-        if (/[A-Z]/.test(password) && /[a-z]/.test(password)) score++;
-        if (/[0-9]/.test(password)) score++;
-        if (/[^a-zA-Z0-9]/.test(password)) score++;
-
-        let label = "faible";
-        if (score >= 5 || bits >= 75) {
-            label = "fort";
-        } else if (score >= 3 || bits >= 45) {
-            label = "moyen";
+            if (prev !== null && code === prev) {
+                effectiveLength += 0.25;
+            } else if (prev2 !== null && Math.abs(code - prev) === 1 && code - prev === prev - prev2) {
+                effectiveLength += 0.35;
+            } else {
+                effectiveLength += 1;
+            }
         }
 
-        return { score, label, bits };
+        let bits = effectiveLength * Math.log2(Math.max(2, pool));
+
+        const uniqueChars = new Set(password).size;
+        if (uniqueChars <= 4) bits *= 0.5;
+
+        const lower = password.toLowerCase();
+        if (COMMON_PASSWORDS.some(word => lower.includes(word))) {
+            bits = Math.min(bits * 0.5, 28);
+        }
+
+        bits = Math.round(bits);
+
+        let level = 1;
+        let label = "faible";
+        if (bits >= 72) {
+            level = 4;
+            label = "fort";
+        } else if (bits >= 50) {
+            level = 3;
+            label = "moyen";
+        } else if (bits >= 30) {
+            level = 2;
+        }
+
+        return { level, label, bits };
     }
 
-    /* =========================================================
-       XSS PROTECTION / SANITIZATION
-    ========================================================= */
-    function escapeHtml(value) {
-        if (value === null || value === undefined) return "";
-        return String(value)
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#039;");
+    const METER_STYLES = [
+        null,
+        { cls: "active-weak", text: "Faible" },
+        { cls: "active-fair", text: "Insuffisant" },
+        { cls: "active-good", text: "Correct" },
+        { cls: "active-strong", text: "Excellent" }
+    ];
+
+    /** Jauge à 4 segments utilisée par les formulaires. */
+    function paintStrengthMeter(prefix, password) {
+        const labelEl = $(prefix + "-strength-label");
+        const segments = [1, 2, 3, 4].map(n => $(`${prefix}-seg-${n}`));
+        segments.forEach(seg => {
+            if (seg) seg.className = "strength-segment";
+        });
+
+        if (!password) {
+            if (labelEl) labelEl.textContent = "Entrez un mot de passe";
+            return;
+        }
+
+        const { level, bits } = analyzePassword(password);
+        const style = METER_STYLES[level];
+        segments.slice(0, level).forEach(seg => {
+            if (seg) seg.classList.add(style.cls);
+        });
+        if (labelEl) labelEl.textContent = `${style.text} · ${bits} bits`;
     }
 
+    function bindStrengthMeter(inputId, prefix) {
+        const input = $(inputId);
+        if (input) input.addEventListener("input", () => paintStrengthMeter(prefix, input.value));
+    }
+
+    bindStrengthMeter("register-password", "reg");
+    bindStrengthMeter("add-password", "add");
+    bindStrengthMeter("pw-new", "pw");
+
     /* =========================================================
-       TURNSTILE HELPERS
+       TURNSTILE (CAPTCHA)
     ========================================================= */
     function renderTurnstileWidget(selector) {
         if (typeof turnstile === "undefined") return null;
@@ -339,16 +816,16 @@
 
     function ensureRegisterTurnstile() {
         if (!captchaEnabledOnServer) return;
-        const wrapper = document.getElementById("register-turnstile-wrapper");
-        if (wrapper) wrapper.style.display = "flex";
+        const wrapper = $("register-turnstile-wrapper");
+        if (wrapper) wrapper.hidden = false;
         if (typeof turnstile !== "undefined" && registerWidgetId === null) {
             registerWidgetId = renderTurnstileWidget("#register-turnstile");
         }
     }
 
     function ensureLoginTurnstile() {
-        const wrapper = document.getElementById("login-turnstile-wrapper");
-        if (wrapper) wrapper.style.display = "flex";
+        const wrapper = $("login-turnstile-wrapper");
+        if (wrapper) wrapper.hidden = false;
         if (typeof turnstile !== "undefined") {
             if (loginWidgetId === null) {
                 loginWidgetId = renderTurnstileWidget("#login-turnstile");
@@ -393,290 +870,325 @@
                 } else {
                     turnstile.reset(selector);
                 }
-            } catch {}
+            } catch { /* widget pas encore rendu */ }
         }
     }
 
     window.onloadTurnstileCallback = function () {
-        if (captchaEnabledOnServer) {
-            const regForm = document.getElementById("register-form");
-            if (regForm && regForm.style.display !== "none") {
-                ensureRegisterTurnstile();
-            }
+        if (captchaEnabledOnServer && registerForm && !registerForm.hidden) {
+            ensureRegisterTurnstile();
         }
+        if (loginCaptchaRequired) ensureLoginTurnstile();
     };
 
     async function checkServerStatus() {
         try {
             const info = await apiFetch("/api");
             captchaEnabledOnServer = Boolean(info && info.captchaEnabled);
-            if (info && info.turnstileSiteKey) {
-                turnstileSiteKey = info.turnstileSiteKey;
-            }
-            const regForm = document.getElementById("register-form");
-            if (captchaEnabledOnServer && regForm && regForm.style.display !== "none") {
+            if (info && info.turnstileSiteKey) turnstileSiteKey = info.turnstileSiteKey;
+            if (info && Number.isInteger(info.kdfIterations)) serverKdfIterations = info.kdfIterations;
+            if (captchaEnabledOnServer && registerForm && !registerForm.hidden) {
                 ensureRegisterTurnstile();
             }
-        } catch {
+        } catch (error) {
             captchaEnabledOnServer = false;
+            if (!authToken) {
+                authMessage.textContent = error.status === 0
+                    ? "Serveur injoignable pour le moment."
+                    : "Le service rencontre un problème. Réessayez dans un instant.";
+            }
         }
     }
 
     /* =========================================================
-       AUTHENTICATION UI & MODE SWITCHING
+       ÉCRAN D'AUTHENTIFICATION
     ========================================================= */
-    const authScreen = document.getElementById("auth-screen");
-    const appContainer = document.getElementById("app");
-    const loginForm = document.getElementById("login-form");
-    const registerForm = document.getElementById("register-form");
-    const loginTab = document.getElementById("login-tab");
-    const registerTab = document.getElementById("register-tab");
-    const authTitle = document.getElementById("auth-title");
-    const authMessage = document.getElementById("auth-message");
+    const authScreen = $("auth-screen");
+    const appContainer = $("app");
+    const loginForm = $("login-form");
+    const registerForm = $("register-form");
+    const loginTab = $("login-tab");
+    const registerTab = $("register-tab");
+    const authTitle = $("auth-title");
+    const authMessage = $("auth-message");
 
     function setAuthMode(mode) {
+        const isLogin = mode === "login";
         authMessage.textContent = "";
-        if (mode === "login") {
-            loginForm.style.display = "block";
-            registerForm.style.display = "none";
-            loginTab.classList.add("active");
-            registerTab.classList.remove("active");
-            authTitle.textContent = "Connexion";
-        } else {
-            loginForm.style.display = "none";
-            registerForm.style.display = "block";
-            loginTab.classList.remove("active");
-            registerTab.classList.add("active");
-            authTitle.textContent = "Créer un compte";
-            ensureRegisterTurnstile();
-        }
+        loginForm.hidden = !isLogin;
+        registerForm.hidden = isLogin;
+        loginTab.classList.toggle("active", isLogin);
+        registerTab.classList.toggle("active", !isLogin);
+        loginTab.setAttribute("aria-selected", String(isLogin));
+        registerTab.setAttribute("aria-selected", String(!isLogin));
+        authTitle.textContent = isLogin ? "Connexion" : "Créer un compte";
+        if (!isLogin) ensureRegisterTurnstile();
     }
 
-    if (loginTab) loginTab.onclick = () => setAuthMode("login");
-    if (registerTab) registerTab.onclick = () => setAuthMode("register");
+    loginTab.addEventListener("click", () => setAuthMode("login"));
+    registerTab.addEventListener("click", () => setAuthMode("register"));
 
-    // Password visibility toggle
+    /* Afficher / masquer un mot de passe */
+    function resetToggleButton(button) {
+        button.textContent = "👁";
+        button.setAttribute("aria-pressed", "false");
+    }
+
     document.querySelectorAll(".toggle-password-btn").forEach(button => {
         button.addEventListener("click", () => {
-            const targetId = button.dataset.target;
-            const input = document.getElementById(targetId);
+            const input = $(button.dataset.target);
             if (!input) return;
-            const isPassword = input.type === "password";
-            input.type = isPassword ? "text" : "password";
-            button.textContent = isPassword ? "🙈" : "👁";
+            const reveal = input.type === "password";
+            input.type = reveal ? "text" : "password";
+            button.textContent = reveal ? "🙈" : "👁";
+            button.setAttribute("aria-pressed", String(reveal));
         });
     });
 
-    // Registration password strength indicator
-    const regPasswordInput = document.getElementById("register-password");
-    if (regPasswordInput) {
-        regPasswordInput.addEventListener("input", (e) => {
-            const val = e.target.value;
-            const { score, label } = calculateEntropyAndStrength(val);
-            const seg1 = document.getElementById("reg-seg-1");
-            const seg2 = document.getElementById("reg-seg-2");
-            const seg3 = document.getElementById("reg-seg-3");
-            const seg4 = document.getElementById("reg-seg-4");
-            const labelEl = document.getElementById("reg-strength-label");
+    function setBusy(button, busy, busyLabel) {
+        if (!button) return;
+        if (busy) {
+            button.dataset.label = button.textContent;
+            button.textContent = busyLabel;
+            button.disabled = true;
+        } else {
+            if (button.dataset.label) button.textContent = button.dataset.label;
+            delete button.dataset.label;
+            button.disabled = false;
+        }
+    }
 
-            [seg1, seg2, seg3, seg4].forEach(s => {
-                if (s) s.className = "strength-segment";
+    /* =========================================================
+       INSCRIPTION
+    ========================================================= */
+    registerForm.addEventListener("submit", async event => {
+        event.preventDefault();
+        const name = $("register-name").value.trim();
+        const email = $("register-email").value.trim().toLowerCase();
+        const password = $("register-password").value;
+        const confirm = $("register-confirm").value;
+        authMessage.textContent = "";
+
+        if (password.length < 8) {
+            authMessage.textContent = "Le mot de passe maître doit contenir au moins 8 caractères.";
+            return;
+        }
+
+        if (password.length > 128) {
+            authMessage.textContent = "Le mot de passe maître ne peut pas dépasser 128 caractères.";
+            return;
+        }
+
+        if (analyzePassword(password).level < 2) {
+            authMessage.textContent = "Ce mot de passe maître est trop facile à deviner. Il protège tout votre coffre : choisissez-en un plus long ou moins courant.";
+            return;
+        }
+
+        if (password !== confirm) {
+            authMessage.textContent = "Les mots de passe ne correspondent pas.";
+            return;
+        }
+
+        let captchaToken = "";
+        if (captchaEnabledOnServer) {
+            captchaToken = getTurnstileToken("#register-turnstile", registerWidgetId);
+            if (!captchaToken) {
+                ensureRegisterTurnstile();
+                authMessage.textContent = "Veuillez compléter la vérification anti-robot.";
+                return;
+            }
+        }
+
+        const submitBtn = $("register-submit");
+        setBusy(submitBtn, true, "Création du coffre…");
+
+        try {
+            const authKey = await deriveAuthKey(password, email);
+            const result = await apiFetch("/api/register", {
+                method: "POST",
+                body: JSON.stringify({ name, email, authKey, captchaToken })
             });
 
-            if (!val) {
-                if (labelEl) labelEl.textContent = "Entrez un mot de passe";
-                return;
-            }
+            const key = await deriveVaultKey(password, result.vaultSalt, result.kdfIterations);
+            startSession(result, key);
+            vaultData = [];
 
-            if (score <= 2) {
-                if (seg1) seg1.classList.add("active-weak");
-                if (labelEl) labelEl.textContent = "Faible";
-            } else if (score <= 3) {
-                if (seg1) seg1.classList.add("active-fair");
-                if (seg2) seg2.classList.add("active-fair");
-                if (labelEl) labelEl.textContent = "Moyen";
-            } else if (score <= 4) {
-                if (seg1) seg1.classList.add("active-good");
-                if (seg2) seg2.classList.add("active-good");
-                if (seg3) seg3.classList.add("active-good");
-                if (labelEl) labelEl.textContent = "Bon";
-            } else {
-                if (seg1) seg1.classList.add("active-strong");
-                if (seg2) seg2.classList.add("active-strong");
-                if (seg3) seg3.classList.add("active-strong");
-                if (seg4) seg4.classList.add("active-strong");
-                if (labelEl) labelEl.textContent = "Excellent";
-            }
-        });
+            showApp(currentUser);
+            showToast("Compte créé. Bienvenue !");
+        } catch (error) {
+            if (!authToken) authMessage.textContent = error.message;
+            resetTurnstile("#register-turnstile", registerWidgetId);
+        } finally {
+            setBusy(submitBtn, false);
+        }
+    });
+
+    function startSession(result, key) {
+        authToken = result.token;
+        currentUser = result.user;
+        vaultSalt = result.vaultSalt;
+        vaultIterations = result.kdfIterations || LEGACY_VAULT_ITERATIONS;
+        vaultKey = key;
+        isLocked = false;
     }
 
     /* =========================================================
-       REGISTRATION HANDLER
+       CONNEXION
     ========================================================= */
-    if (registerForm) {
-        registerForm.addEventListener("submit", async event => {
-            event.preventDefault();
-            const name = document.getElementById("register-name").value.trim();
-            const email = document.getElementById("register-email").value.trim().toLowerCase();
-            const password = document.getElementById("register-password").value;
-            const confirm = document.getElementById("register-confirm").value;
-            authMessage.textContent = "";
+    loginForm.addEventListener("submit", async event => {
+        event.preventDefault();
+        const email = $("login-email").value.trim().toLowerCase();
+        const password = $("login-password").value;
+        authMessage.textContent = "";
 
-            if (password.length < 8) {
-                authMessage.textContent = "Le mot de passe maître doit contenir au moins 8 caractères.";
+        let captchaToken = "";
+        if (loginCaptchaRequired) {
+            captchaToken = getTurnstileToken("#login-turnstile", loginWidgetId);
+            if (!captchaToken) {
+                authMessage.textContent = "Veuillez compléter la vérification anti-robot.";
                 return;
             }
+        }
 
-            if (password !== confirm) {
-                authMessage.textContent = "Les mots de passe ne correspondent pas.";
-                return;
-            }
+        const submitBtn = $("login-submit");
+        setBusy(submitBtn, true, "Déverrouillage…");
 
-            let captchaToken = "";
-            if (captchaEnabledOnServer && registerWidgetId !== null) {
-                captchaToken = getTurnstileToken("#register-turnstile", registerWidgetId);
-                if (!captchaToken) {
-                    authMessage.textContent = "Veuillez compléter la vérification anti-robot.";
-                    return;
-                }
-            }
+        try {
+            const authKey = await deriveAuthKey(password, email);
 
-            const submitBtn = document.getElementById("register-submit");
-            submitBtn.disabled = true;
-
+            let result;
             try {
-                const result = await apiFetch("/api/register", {
+                result = await apiFetch("/api/login", {
                     method: "POST",
-                    body: JSON.stringify({ name, email, password, captchaToken })
+                    body: JSON.stringify({ email, authKey, captchaToken })
                 });
-
-                authToken = result.token;
-                currentUser = result.user;
-                vaultSalt = result.vaultSalt;
-                vaultKey = await deriveVaultKey(password, vaultSalt);
-                vaultData = [];
-
-                showApp(currentUser);
-                showToast("✓ Compte créé avec succès ! Bienvenue.");
             } catch (error) {
-                authMessage.textContent = error.message;
-                resetTurnstile("#register-turnstile", registerWidgetId);
-            } finally {
-                submitBtn.disabled = false;
+                if (!(error.data && error.data.legacyAuth)) throw error;
+                // Compte créé avant la dérivation côté navigateur : le
+                // mot de passe maître est transmis une dernière fois pour
+                // migrer le compte. Il ne le sera plus jamais ensuite.
+                result = await apiFetch("/api/login", {
+                    method: "POST",
+                    body: JSON.stringify({ email, authKey, password, captchaToken })
+                });
             }
-        });
-    }
+
+            const key = await deriveVaultKey(password, result.vaultSalt, result.kdfIterations);
+            startSession(result, key);
+
+            await loadVaultFromServer();
+
+            loginCaptchaRequired = false;
+            $("login-turnstile-wrapper").hidden = true;
+
+            showApp(currentUser);
+            showToast(result.upgraded
+                ? "Connexion réussie — sécurité du compte mise à niveau"
+                : "Connexion réussie");
+        } catch (error) {
+            // Session entamée puis échec (ex : coffre illisible) → on repart propre
+            if (authToken) logout({ silent: true });
+            authMessage.textContent = error.message;
+            if (error.data && error.data.captchaRequired) {
+                loginCaptchaRequired = true;
+                ensureLoginTurnstile();
+            } else if (loginWidgetId !== null) {
+                resetTurnstile("#login-turnstile", loginWidgetId);
+            }
+        } finally {
+            setBusy(submitBtn, false);
+        }
+    });
 
     /* =========================================================
-       LOGIN HANDLER
+       CHARGEMENT ET DÉCHIFFREMENT DU COFFRE
     ========================================================= */
-    if (loginForm) {
-        loginForm.addEventListener("submit", async event => {
-            event.preventDefault();
-            const email = document.getElementById("login-email").value.trim().toLowerCase();
-            const password = document.getElementById("login-password").value;
-            authMessage.textContent = "";
+    function buildEntry(serverEntry, secrets) {
+        const analysis = secrets.decryptError
+            ? { label: "faible", bits: 0 }
+            : analyzePassword(secrets.password);
 
-            let captchaToken = "";
-            if (loginCaptchaRequired) {
-                captchaToken = getTurnstileToken("#login-turnstile", loginWidgetId);
-                if (!captchaToken) {
-                    authMessage.textContent = "Veuillez compléter la vérification anti-robot.";
-                    return;
-                }
-            }
-
-            const submitBtn = document.getElementById("login-submit");
-            submitBtn.disabled = true;
-
-            try {
-                const result = await apiFetch("/api/login", {
-                    method: "POST",
-                    body: JSON.stringify({ email, password, captchaToken })
-                });
-
-                authToken = result.token;
-                currentUser = result.user;
-                vaultSalt = result.vaultSalt;
-                vaultKey = await deriveVaultKey(password, vaultSalt);
-
-                await loadVaultFromServer();
-
-                loginCaptchaRequired = false;
-                const loginWrapper = document.getElementById("login-turnstile-wrapper");
-                if (loginWrapper) loginWrapper.style.display = "none";
-
-                showApp(currentUser);
-                showToast("✓ Connexion réussie au coffre");
-            } catch (error) {
-                authMessage.textContent = error.message;
-                if (error.data && error.data.captchaRequired) {
-                    loginCaptchaRequired = true;
-                    ensureLoginTurnstile();
-                } else if (loginWidgetId !== null) {
-                    resetTurnstile("#login-turnstile", loginWidgetId);
-                }
-            } finally {
-                submitBtn.disabled = false;
-            }
-        });
+        return {
+            id: serverEntry.id,
+            icon: serverEntry.icon || "🔐",
+            name: serverEntry.name,
+            user: serverEntry.user,
+            favorite: Boolean(serverEntry.favorite),
+            createdAt: serverEntry.createdAt,
+            updatedAt: serverEntry.updatedAt || serverEntry.createdAt,
+            password: secrets.password || "",
+            url: secrets.url || "",
+            notes: secrets.notes || "",
+            pwdAt: secrets.pwdAt || serverEntry.createdAt,
+            totp: sanitizeTotp(secrets.totp),
+            decryptError: Boolean(secrets.decryptError),
+            strength: analysis.label,
+            entropy: analysis.bits
+        };
     }
 
-    /* =========================================================
-       VAULT LOADING & CLIENT DECRYPTION
-    ========================================================= */
     async function loadVaultFromServer() {
         const entries = await apiFetch("/api/vault");
-        vaultData = [];
+        const key = vaultKey;
+        const decrypted = [];
 
         for (const entry of entries) {
-            let password = "";
+            const secrets = { password: "", decryptError: false };
+
             try {
-                password = await decryptFromVault(entry.passwordCipher, entry.iv);
-            } catch (err) {
+                secrets.password = await decryptString(entry.passwordCipher, entry.iv, key);
+            } catch {
                 console.warn("Échec du déchiffrement pour l'accès :", entry.id);
-                password = "[Erreur de déchiffrement]";
+                secrets.decryptError = true;
             }
 
-            const { label: strength, bits: entropy } = calculateEntropyAndStrength(password);
+            if (!secrets.decryptError && entry.extraCipher && entry.extraIv) {
+                try {
+                    const extra = JSON.parse(await decryptString(entry.extraCipher, entry.extraIv, key));
+                    if (extra && typeof extra === "object") {
+                        if (typeof extra.url === "string") secrets.url = extra.url;
+                        if (typeof extra.notes === "string") secrets.notes = extra.notes;
+                        if (typeof extra.pwdAt === "string") secrets.pwdAt = extra.pwdAt;
+                        if (extra.totp) secrets.totp = extra.totp;
+                    }
+                } catch {
+                    console.warn("Données complémentaires illisibles pour l'accès :", entry.id);
+                }
+            }
 
-            vaultData.push({
-                id: entry.id,
-                icon: entry.icon || "🔐",
-                name: entry.name,
-                user: entry.user,
-                password,
-                strength,
-                entropy,
-                createdAt: entry.createdAt
-            });
+            decrypted.push(buildEntry(entry, secrets));
         }
+
+        vaultData = decrypted;
     }
 
     /* =========================================================
-       APP DISPLAY, NAVIGATION & LOGOUT
+       AFFICHAGE DE L'APPLICATION, DÉCONNEXION, DÉVERROUILLAGE
     ========================================================= */
     function showApp(account) {
-        authScreen.style.display = "none";
+        authScreen.hidden = true;
         appContainer.classList.add("visible");
+        appContainer.inert = false;
 
-        const sidebarUserEl = document.getElementById("sidebar-user");
-        if (sidebarUserEl) sidebarUserEl.textContent = account.email;
-
-        const avatarEl = document.getElementById("user-avatar-initials");
-        if (avatarEl) {
-            const initial = (account.name || account.email || "U").charAt(0).toUpperCase();
-            avatarEl.textContent = initial;
-        }
+        const initial = (account.name || account.email || "U").charAt(0).toUpperCase();
+        document.querySelectorAll("[data-user-initial]").forEach(el => { el.textContent = initial; });
+        document.querySelectorAll("[data-user-email]").forEach(el => { el.textContent = account.email; });
+        document.querySelectorAll("[data-user-name]").forEach(el => { el.textContent = account.name || "Utilisateur"; });
 
         goToPage("home");
-        renderVault();
-        updateDashboardMetrics();
+        refreshAllViews();
         startInactivityMonitor();
     }
 
-    function logout() {
+    function refreshAllViews() {
+        renderVault();
+        updateDashboardMetrics();
+    }
+
+    function logout(options = {}) {
         stopInactivityMonitor();
+
+        const hadSecretInClipboard = Boolean(clipboardClearTimeout);
 
         authToken = null;
         currentUser = null;
@@ -686,393 +1198,545 @@
         selectedVaultId = null;
         editingEntryId = null;
         loginCaptchaRequired = false;
+        isLocked = false;
 
-        const loginWrapper = document.getElementById("login-turnstile-wrapper");
-        if (loginWrapper) loginWrapper.style.display = "none";
+        if (hadSecretInClipboard) clearClipboardNow(false);
+        if (confirmResolver) settleConfirm(false);
+        document.querySelectorAll(".modal-overlay.active").forEach(m => closeModal(m.id));
+
+        $("login-turnstile-wrapper").hidden = true;
 
         wipeSensitiveDOM();
 
         appContainer.classList.remove("visible");
-        authScreen.style.display = "grid";
+        appContainer.inert = false;
+        authScreen.hidden = false;
 
-        if (loginForm) loginForm.reset();
-        if (registerForm) registerForm.reset();
+        loginForm.reset();
+        registerForm.reset();
+        paintStrengthMeter("reg", "");
 
         resetTurnstile("#login-turnstile", loginWidgetId);
         resetTurnstile("#register-turnstile", registerWidgetId);
 
         setAuthMode("login");
-        showToast("✓ Déconnexion effectuée. Le coffre est sécurisé.");
+        if (!options.silent) showToast("Déconnexion effectuée. Le coffre est sécurisé.");
     }
 
-    const logoutBtn = document.getElementById("logout-btn");
-    if (logoutBtn) logoutBtn.addEventListener("click", logout);
+    document.querySelectorAll("[data-action='logout']").forEach(btn => {
+        btn.addEventListener("click", () => logout());
+    });
+    document.querySelectorAll("[data-action='lock']").forEach(btn => {
+        btn.addEventListener("click", () => lockVault("Coffre verrouillé"));
+    });
 
-    const quickLockBtn = document.getElementById("quick-lock-btn");
-    if (quickLockBtn) quickLockBtn.addEventListener("click", lockVaultDueToInactivity);
+    $("unlock-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        const password = $("lock-password").value;
+        const unlockBtn = $("unlock-submit");
+        const lockMessage = $("lock-message");
+        lockMessage.textContent = "";
 
-    /* Unlock Modal Handler */
-    const unlockForm = document.getElementById("unlock-form");
-    if (unlockForm) {
-        unlockForm.addEventListener("submit", async (e) => {
-            e.preventDefault();
-            const password = document.getElementById("lock-password").value;
-            const unlockBtn = document.getElementById("unlock-submit");
-            unlockBtn.disabled = true;
+        if (!vaultSalt || !currentUser) {
+            logout({ silent: true });
+            return;
+        }
 
-            try {
-                if (!vaultSalt) {
-                    logout();
-                    return;
-                }
+        setBusy(unlockBtn, true, "Vérification…");
 
-                const derivedKey = await deriveVaultKey(password, vaultSalt);
-                // Verify key by testing with the server
-                vaultKey = derivedKey;
-                await loadVaultFromServer();
+        try {
+            // Le serveur confirme que le mot de passe est le bon AVANT que
+            // l'on reconstruise la clé : sans cette étape, un mot de passe
+            // erroné « ouvrirait » un coffre vide et chiffrerait les
+            // nouvelles entrées avec une mauvaise clé.
+            const authKey = await deriveAuthKey(password, currentUser.email);
+            await apiFetch("/api/verify", {
+                method: "POST",
+                body: JSON.stringify({ authKey })
+            });
 
-                document.getElementById("lock-modal").classList.remove("active");
-                document.getElementById("lock-password").value = "";
-                startInactivityMonitor();
-                renderVault();
-                updateDashboardMetrics();
-                showToast("✓ Coffre déverrouillé");
-            } catch {
-                showToast("Mot de passe incorrect", "error");
-            } finally {
-                unlockBtn.disabled = false;
-            }
-        });
-    }
+            vaultKey = await deriveVaultKey(password, vaultSalt, vaultIterations);
+            await loadVaultFromServer();
+
+            isLocked = false;
+            appContainer.inert = false;
+            closeModal("lock-modal");
+            startInactivityMonitor();
+            refreshAllViews();
+            showToast("Coffre déverrouillé");
+        } catch (error) {
+            vaultKey = null;
+            if (!authToken) return; // session expirée : déjà redirigé vers la connexion
+            lockMessage.textContent = error.status === 403
+                ? "Mot de passe maître incorrect."
+                : error.message;
+            $("lock-password").select();
+        } finally {
+            setBusy(unlockBtn, false);
+        }
+    });
 
     /* =========================================================
-       NAVIGATION BETWEEN PAGES
+       NAVIGATION ENTRE LES PAGES
     ========================================================= */
     const navButtons = document.querySelectorAll(".nav-item-btn");
     const pages = document.querySelectorAll(".page");
-    const pageTitle = document.getElementById("page-title");
+    const pageTitle = $("page-title");
     const titles = {
         home: "Accueil",
         vault: "Mon coffre",
         dashboard: "Centre de sécurité"
     };
+    let onHomeVisible = null;
 
     function goToPage(pageName) {
-        pages.forEach(sec => sec.classList.remove("active"));
-        const targetPage = document.getElementById(pageName);
-        if (targetPage) targetPage.classList.add("active");
+        pages.forEach(sec => sec.classList.toggle("active", sec.id === pageName));
 
         navButtons.forEach(btn => {
-            btn.classList.toggle("active", btn.dataset.page === pageName);
+            const active = btn.dataset.page === pageName;
+            btn.classList.toggle("active", active);
+            if (active) btn.setAttribute("aria-current", "page");
+            else btn.removeAttribute("aria-current");
         });
 
         if (pageTitle) pageTitle.textContent = titles[pageName] || "VaultBridge";
 
-        if (pageName === "vault") {
-            renderVault();
-        } else if (pageName === "dashboard") {
-            updateDashboardMetrics();
-        }
+        if (pageName === "vault") renderVault();
+        else updateDashboardMetrics();
+
+        if (pageName === "home" && onHomeVisible) onHomeVisible();
+        window.scrollTo({ top: 0 });
     }
 
     document.querySelectorAll("[data-page]").forEach(button => {
-        button.addEventListener("click", () => goToPage(button.dataset.page));
+        button.addEventListener("click", () => {
+            if (button.dataset.filter) setFilter(button.dataset.filter);
+            goToPage(button.dataset.page);
+        });
     });
 
     /* =========================================================
-       PASSWORD HEALTH & REUSE DETECTION
+       RÉUTILISATION DES MOTS DE PASSE
     ========================================================= */
-    function getPasswordReuseCounts() {
-        const counts = {};
+    function getReuseCounts() {
+        const counts = new Map();
         vaultData.forEach(entry => {
-            if (entry.password && entry.password !== "[Erreur de déchiffrement]") {
-                counts[entry.password] = (counts[entry.password] || 0) + 1;
+            if (entry.password && !entry.decryptError) {
+                counts.set(entry.password, (counts.get(entry.password) || 0) + 1);
             }
         });
         return counts;
     }
 
+    const isReused = (entry, counts) => !entry.decryptError && (counts.get(entry.password) || 0) > 1;
+    const isWeak = (entry) => !entry.decryptError && entry.strength === "faible";
+
     /* =========================================================
-       VAULT RENDERING & FILTERING
+       LISTE DU COFFRE
     ========================================================= */
-    const vaultItemsContainer = document.getElementById("vault-items");
-    const vaultDetailContainer = document.getElementById("vault-detail");
+    const vaultItemsContainer = $("vault-items");
+    const vaultDetailContainer = $("vault-detail");
+    const searchInput = $("search");
+    const searchClearBtn = $("search-clear");
+    const sortSelect = $("vault-sort");
+
+    function setFilter(filter) {
+        activeFilter = filter || "all";
+        document.querySelectorAll(".filter-pill").forEach(pill => {
+            const active = pill.dataset.filter === activeFilter;
+            pill.classList.toggle("active", active);
+            pill.setAttribute("aria-pressed", String(active));
+        });
+    }
 
     function getFilteredVaultData() {
-        const reuseCounts = getPasswordReuseCounts();
+        const counts = getReuseCounts();
         let list = [...vaultData];
 
-        if (activeFilter === "strong") {
-            list = list.filter(e => e.strength === "fort");
-        } else if (activeFilter === "weak") {
-            list = list.filter(e => e.strength === "faible");
-        } else if (activeFilter === "reused") {
-            list = list.filter(e => (reuseCounts[e.password] || 0) > 1);
-        }
+        if (activeFilter === "favorites") list = list.filter(e => e.favorite);
+        else if (activeFilter === "strong") list = list.filter(e => !e.decryptError && e.strength === "fort");
+        else if (activeFilter === "weak") list = list.filter(isWeak);
+        else if (activeFilter === "reused") list = list.filter(e => isReused(e, counts));
 
-        const query = (document.getElementById("search")?.value || "").toLowerCase().trim();
+        const query = (searchInput?.value || "").toLowerCase().trim();
         if (query) {
             list = list.filter(e =>
                 (e.name || "").toLowerCase().includes(query) ||
-                (e.user || "").toLowerCase().includes(query)
+                (e.user || "").toLowerCase().includes(query) ||
+                (e.url || "").toLowerCase().includes(query)
             );
         }
 
-        return list;
+        const byName = (a, b) => (a.name || "").localeCompare(b.name || "", "fr", { sensitivity: "base" });
+        const time = (value) => new Date(value).getTime() || 0;
+
+        list.sort((a, b) => {
+            if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+            if (sortMode === "recent") return time(b.updatedAt) - time(a.updatedAt) || byName(a, b);
+            if (sortMode === "oldest") return time(a.createdAt) - time(b.createdAt) || byName(a, b);
+            return byName(a, b);
+        });
+
+        return { list, counts };
     }
 
     function renderVault() {
         if (!vaultItemsContainer) return;
-        const filtered = getFilteredVaultData();
+        const { list, counts } = getFilteredVaultData();
         vaultItemsContainer.innerHTML = "";
 
-        // Update badge count
-        const badgeCount = document.getElementById("vault-badge-count");
+        const badgeCount = $("vault-badge-count");
         if (badgeCount) badgeCount.textContent = vaultData.length;
 
-        if (filtered.length === 0) {
-            vaultItemsContainer.innerHTML = `
-                <div style="padding: 30px; text-align: center; color: var(--text-dim); font-size: 0.85rem;">
-                    Aucun accès trouvé.
-                </div>
-            `;
-            return;
+        const resultCount = $("vault-result-count");
+        if (resultCount) {
+            resultCount.textContent = list.length === vaultData.length
+                ? `${vaultData.length} accès`
+                : `${list.length} sur ${vaultData.length}`;
         }
 
-        const reuseCounts = getPasswordReuseCounts();
+        if (vaultData.length === 0) {
+            vaultItemsContainer.innerHTML = `
+                <div class="list-empty-state">
+                    <div class="list-empty-icon" aria-hidden="true">🔐</div>
+                    <strong>Votre coffre est vide</strong>
+                    <p>Ajoutez votre premier accès : il sera chiffré avant de quitter ce navigateur.</p>
+                    <button type="button" class="primary-btn" id="empty-add-btn">+ Ajouter un accès</button>
+                </div>
+            `;
+            $("empty-add-btn").addEventListener("click", openAddModal);
+        } else if (list.length === 0) {
+            vaultItemsContainer.innerHTML = `
+                <div class="list-empty-state">
+                    <strong>Aucun résultat</strong>
+                    <p>Aucun accès ne correspond à cette recherche ou à ce filtre.</p>
+                    <button type="button" class="secondary-btn" id="reset-filters-btn">Tout afficher</button>
+                </div>
+            `;
+            $("reset-filters-btn").addEventListener("click", () => {
+                if (searchInput) searchInput.value = "";
+                if (searchClearBtn) searchClearBtn.classList.remove("visible");
+                setFilter("all");
+                renderVault();
+            });
+        }
 
-        filtered.forEach(entry => {
-            const isReused = (reuseCounts[entry.password] || 0) > 1;
-            const isSelected = selectedVaultId === entry.id;
-
+        list.forEach(entry => {
             const card = document.createElement("button");
-            card.className = `vault-item-card ${isSelected ? "selected" : ""}`;
+            card.type = "button";
+            card.className = "vault-item-card" + (selectedVaultId === entry.id ? " selected" : "");
+            card.setAttribute("role", "listitem");
+
+            const tag = entry.decryptError
+                ? '<span class="strength-tag faible">illisible</span>'
+                : `<span class="strength-tag ${entry.strength}">${entry.strength}</span>`;
+
             card.innerHTML = `
-                <span class="vault-item-icon">${escapeHtml(entry.icon)}</span>
+                <span class="vault-item-icon" aria-hidden="true">${escapeHtml(entry.icon)}</span>
                 <div class="vault-item-meta">
-                    <strong>${escapeHtml(entry.name)}</strong>
+                    <strong>${entry.favorite ? '<span class="fav-mark" title="Favori">★</span> ' : ""}${escapeHtml(entry.name)}</strong>
                     <small>${escapeHtml(entry.user)}</small>
                 </div>
-                ${isReused ? '<span class="strength-tag faible" title="Mot de passe réutilisé">🔁 Réutilisé</span>' : ''}
-                <span class="strength-tag ${entry.strength}">${entry.strength}</span>
+                ${entry.totp ? '<span class="totp-badge" title="Code 2FA enregistré">2FA</span>' : ""}
+                ${isReused(entry, counts) ? '<span class="strength-tag faible reuse-tag" title="Mot de passe réutilisé">🔁<span> Réutilisé</span></span>' : ""}
+                ${tag}
             `;
 
-            card.onclick = () => {
-                selectedVaultId = entry.id;
-                renderVault();
-                renderVaultDetail(entry);
-            };
-
+            card.addEventListener("click", () => selectEntry(entry.id, true));
             vaultItemsContainer.appendChild(card);
         });
 
-        // If something was already selected, update detail
-        if (selectedVaultId) {
-            const currentSelected = vaultData.find(e => e.id === selectedVaultId);
-            if (currentSelected) renderVaultDetail(currentSelected);
+        const current = selectedVaultId ? vaultData.find(e => e.id === selectedVaultId) : null;
+        if (current) {
+            renderVaultDetail(current);
+        } else {
+            selectedVaultId = null;
+            if (vaultDetailContainer) vaultDetailContainer.innerHTML = EMPTY_DETAIL_HTML;
         }
     }
+
+    function selectEntry(id, scrollOnMobile) {
+        // Changer d'entrée re-masque toujours le mot de passe
+        if (selectedVaultId !== id) revealedEntryId = null;
+        selectedVaultId = id;
+        renderVault();
+        if (scrollOnMobile && window.matchMedia("(max-width: 1180px)").matches && vaultDetailContainer) {
+            vaultDetailContainer.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+    }
+
+    /* =========================================================
+       DÉTAIL D'UN ACCÈS
+    ========================================================= */
+    let revealedEntryId = null;
 
     function renderVaultDetail(entry) {
         if (!vaultDetailContainer) return;
-        let passwordVisible = false;
-        const reuseCounts = getPasswordReuseCounts();
-        const isReused = (reuseCounts[entry.password] || 0) > 1;
+        const counts = getReuseCounts();
+        const reused = isReused(entry, counts);
+        const passwordVisible = revealedEntryId === entry.id && !entry.decryptError;
+        const safeUrl = normalizeUrl(entry.url);
+        const meterClass = entry.strength === "fort" ? "strong" : entry.strength === "moyen" ? "fair" : "weak";
+        const meterLevel = entry.strength === "fort" ? 3 : entry.strength === "moyen" ? 2 : 1;
 
-        function render() {
-            vaultDetailContainer.innerHTML = `
-                <div class="detail-header-card">
-                    <div class="detail-brand-info">
-                        <div class="detail-hero-icon">${escapeHtml(entry.icon)}</div>
-                        <div class="detail-title-block">
-                            <h3>${escapeHtml(entry.name)}</h3>
-                            <small>Identifiant : ${escapeHtml(entry.user)}</small>
-                        </div>
-                    </div>
-                    <div style="display:flex;gap:8px;align-items:center;">
-                        ${isReused ? '<span class="strength-tag faible">⚠️ Mot de passe réutilisé</span>' : ''}
-                        <span class="strength-tag ${entry.strength}">${entry.strength}</span>
+        const urlBlock = entry.url ? `
+            <div class="detail-field-box">
+                <div class="detail-field-label">Site web</div>
+                <div class="detail-field-content">
+                    <span class="detail-field-value">${escapeHtml(entry.url)}</span>
+                    <div class="detail-field-actions">
+                        ${safeUrl ? `<a class="icon-btn" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">↗ Ouvrir</a>` : ""}
+                        <button type="button" class="icon-btn" data-copy="url">⧉ Copier</button>
                     </div>
                 </div>
+            </div>` : "";
 
-                <div class="detail-fields-group">
-                    <div class="detail-field-box">
-                        <div class="detail-field-label">SERVICE / APPLICATION</div>
-                        <div class="detail-field-content">
-                            <span class="detail-field-value">${escapeHtml(entry.name)}</span>
-                            <div class="detail-field-actions">
-                                <button class="icon-btn" id="copy-service-btn">⧉ Copier</button>
-                            </div>
-                        </div>
+        const notesBlock = entry.notes ? `
+            <div class="detail-field-box">
+                <div class="detail-field-label">Notes chiffrées</div>
+                <div class="detail-notes">${escapeHtml(entry.notes)}</div>
+            </div>` : "";
+
+        const totpBlock = entry.totp ? `
+            <div class="detail-field-box">
+                <div class="detail-field-label">Code de validation (2FA)</div>
+                <div class="detail-field-content">
+                    <span class="detail-field-value totp-code" id="totp-code" aria-live="off">••• •••</span>
+                    <div class="detail-field-actions">
+                        <span class="totp-timer" id="totp-timer" title="Temps restant avant le prochain code"></span>
+                        <button type="button" class="icon-btn" data-copy="totp">⧉ Copier</button>
                     </div>
+                </div>
+                <div class="totp-progress"><div id="totp-progress-bar"></div></div>
+            </div>` : "";
 
-                    <div class="detail-field-box">
-                        <div class="detail-field-label">IDENTIFIANT / EMAIL</div>
-                        <div class="detail-field-content">
-                            <span class="detail-field-value">${escapeHtml(entry.user)}</span>
-                            <div class="detail-field-actions">
-                                <button class="icon-btn" id="copy-user-btn">⧉ Copier</button>
-                            </div>
-                        </div>
+        const passwordBlock = entry.decryptError ? `
+            <div class="detail-field-box detail-field-error">
+                <div class="detail-field-label">Mot de passe</div>
+                <p>Cette entrée n'a pas pu être déchiffrée avec votre clé actuelle. Vous pouvez la modifier pour enregistrer un nouveau mot de passe, ou la supprimer.</p>
+            </div>` : `
+            <div class="detail-field-box">
+                <div class="detail-field-label">Mot de passe</div>
+                <div class="detail-field-content">
+                    <span class="detail-field-value">${passwordVisible ? escapeHtml(entry.password) : "••••••••••••••••"}</span>
+                    <div class="detail-field-actions">
+                        <button type="button" class="icon-btn" id="toggle-pwd-btn" aria-pressed="${passwordVisible}">
+                            ${passwordVisible ? "🙈 Masquer" : "👁 Afficher"}
+                        </button>
+                        <button type="button" class="icon-btn" data-copy="password">⧉ Copier</button>
                     </div>
+                </div>
+            </div>
 
-                    <div class="detail-field-box">
-                        <div class="detail-field-label">MOT DE PASSE CHIFFRÉ (AES-GCM)</div>
-                        <div class="detail-field-content">
-                            <span class="detail-field-value" style="font-family: var(--font-mono)">
-                                ${passwordVisible ? escapeHtml(entry.password) : "••••••••••••••••"}
-                            </span>
-                            <div class="detail-field-actions">
-                                <button class="icon-btn" id="toggle-pwd-btn">
-                                    ${passwordVisible ? "🙈 Masquer" : "👁 Afficher"}
-                                </button>
-                                <button class="icon-btn" id="copy-pwd-btn">⧉ Copier</button>
-                            </div>
-                        </div>
+            <div class="detail-security-audit-box">
+                <div class="audit-meta-row">
+                    <span>Robustesse estimée</span>
+                    <strong>${entry.entropy} bits (${entry.strength})</strong>
+                </div>
+                <div class="strength-bar-track">
+                    ${[1, 2, 3].map(n => `<div class="strength-segment ${n <= meterLevel ? "active-" + meterClass : ""}"></div>`).join("")}
+                </div>
+                ${reused ? '<p class="audit-hint">Ce mot de passe est utilisé pour plusieurs accès : si l\'un d\'eux fuit, les autres sont exposés.</p>' : ""}
+            </div>`;
+
+        vaultDetailContainer.innerHTML = `
+            <div class="detail-header-card">
+                <div class="detail-brand-info">
+                    <div class="detail-hero-icon" aria-hidden="true">${escapeHtml(entry.icon)}</div>
+                    <div class="detail-title-block">
+                        <h3>${escapeHtml(entry.name)}</h3>
+                        <small>${escapeHtml(entry.user)}</small>
                     </div>
+                </div>
+                <div class="detail-header-tags">
+                    ${reused ? '<span class="strength-tag faible">🔁 Réutilisé</span>' : ""}
+                    ${entry.decryptError ? "" : `<span class="strength-tag ${entry.strength}">${entry.strength}</span>`}
+                    <button type="button" class="fav-toggle-btn ${entry.favorite ? "active" : ""}" id="favorite-entry-btn"
+                            aria-pressed="${entry.favorite}" title="${entry.favorite ? "Retirer des favoris" : "Ajouter aux favoris"}">
+                        ${entry.favorite ? "★" : "☆"}
+                    </button>
+                </div>
+            </div>
 
-                    <div class="detail-security-audit-box">
-                        <div class="audit-meta-row">
-                            <span>Robustesse cryptographique</span>
-                            <strong>${entry.entropy || 0} bits d'entropie (${entry.strength})</strong>
-                        </div>
-                        <div class="strength-bar-track">
-                            <div class="strength-segment active-${entry.strength === 'fort' ? 'strong' : entry.strength === 'moyen' ? 'fair' : 'weak'}"></div>
-                            <div class="strength-segment ${entry.strength !== 'faible' ? 'active-' + (entry.strength === 'fort' ? 'strong' : 'fair') : ''}"></div>
-                            <div class="strength-segment ${entry.strength === 'fort' ? 'active-strong' : ''}"></div>
+            <div class="detail-fields-group">
+                <div class="detail-field-box">
+                    <div class="detail-field-label">Identifiant / Email</div>
+                    <div class="detail-field-content">
+                        <span class="detail-field-value">${escapeHtml(entry.user)}</span>
+                        <div class="detail-field-actions">
+                            <button type="button" class="icon-btn" data-copy="user">⧉ Copier</button>
                         </div>
                     </div>
                 </div>
+                ${passwordBlock}
+                ${totpBlock}
+                ${urlBlock}
+                ${notesBlock}
+            </div>
 
-                <div class="detail-footer-actions">
-                    <div class="left-actions">
-                        <button class="primary-btn" id="main-copy-btn">
-                            ⚡ Copier le mot de passe
-                        </button>
-                        <button class="secondary-btn" id="edit-entry-btn">
-                            ✏️ Modifier
-                        </button>
-                    </div>
-                    <div class="right-actions">
-                        <button class="danger-btn" id="delete-entry-btn">
-                            🗑️ Supprimer
-                        </button>
-                    </div>
+            <div class="detail-dates">
+                <span>Créé le ${escapeHtml(formatDate(entry.createdAt))}</span>
+                <span>Mot de passe changé ${escapeHtml(formatRelative(entry.pwdAt))}</span>
+            </div>
+
+            <div class="detail-footer-actions">
+                <div class="left-actions">
+                    ${entry.decryptError ? "" : '<button type="button" class="primary-btn" data-copy="password">⚡ Copier le mot de passe</button>'}
+                    <button type="button" class="secondary-btn" id="edit-entry-btn">✏️ Modifier</button>
                 </div>
-            `;
+                <div class="right-actions">
+                    <button type="button" class="danger-btn" id="delete-entry-btn">🗑️ Supprimer</button>
+                </div>
+            </div>
+        `;
 
-            // Event bindings
-            document.getElementById("toggle-pwd-btn").onclick = () => {
-                passwordVisible = !passwordVisible;
-                render();
-            };
-
-            document.getElementById("copy-service-btn").onclick = () => {
-                copyToClipboardSecure(entry.name, "✓ Nom du service copié");
-            };
-
-            document.getElementById("copy-user-btn").onclick = () => {
-                copyToClipboardSecure(entry.user, "✓ Identifiant copié");
-            };
-
-            document.getElementById("copy-pwd-btn").onclick = () => {
-                copyToClipboardSecure(entry.password, "✓ Mot de passe copié (nettoyage auto dans 30s)");
-            };
-
-            document.getElementById("main-copy-btn").onclick = () => {
-                copyToClipboardSecure(entry.password, "✓ Mot de passe copié (nettoyage auto dans 30s)");
-            };
-
-            document.getElementById("edit-entry-btn").onclick = () => {
-                openEditModal(entry);
-            };
-
-            document.getElementById("delete-entry-btn").onclick = async () => {
-                if (!confirm(`Supprimer définitivement l'accès "${entry.name}" ?`)) return;
-                try {
-                    await apiFetch(`/api/vault/${entry.id}`, { method: "DELETE" });
-                    vaultData = vaultData.filter(item => item.id !== entry.id);
-                    selectedVaultId = null;
-                    renderVault();
-                    updateDashboardMetrics();
-
-                    vaultDetailContainer.innerHTML = `
-                        <div class="empty-state-view">
-                            <div class="empty-state-icon" style="color:var(--state-success);border-color:var(--state-success-border)">✓</div>
-                            <h3>Accès supprimé avec succès</h3>
-                            <p>Les données ont été effacées de votre coffre chiffré.</p>
-                        </div>
-                    `;
-                    showToast("✓ Accès supprimé du coffre");
-                } catch (error) {
-                    showToast(error.message, "error");
-                }
-            };
+        const toggleBtn = $("toggle-pwd-btn");
+        if (toggleBtn) {
+            toggleBtn.addEventListener("click", () => {
+                revealedEntryId = passwordVisible ? null : entry.id;
+                renderVaultDetail(entry);
+                const again = $("toggle-pwd-btn");
+                if (again) again.focus();
+            });
         }
 
-        render();
+        vaultDetailContainer.querySelectorAll("[data-copy]").forEach(button => {
+            button.addEventListener("click", () => {
+                const field = button.dataset.copy;
+                if (field === "password") {
+                    copyToClipboardSecure(entry.password, "Mot de passe copié (effacé dans 30 s)");
+                } else if (field === "totp") {
+                    if (totpCurrentCode) copyToClipboardSecure(totpCurrentCode, "Code 2FA copié (effacé dans 30 s)");
+                } else if (field === "user") {
+                    copyToClipboardSecure(entry.user, "Identifiant copié", false);
+                } else if (field === "url") {
+                    copyToClipboardSecure(entry.url, "Adresse copiée", false);
+                }
+            });
+        });
+
+        startTotpTicker(entry);
+
+        $("favorite-entry-btn").addEventListener("click", () => toggleFavorite(entry));
+        $("edit-entry-btn").addEventListener("click", () => openEditModal(entry));
+        $("delete-entry-btn").addEventListener("click", () => deleteEntry(entry));
     }
 
-    /* Filter pills listener */
+    async function toggleFavorite(entry) {
+        const next = !entry.favorite;
+        try {
+            await apiFetch(`/api/vault/${entry.id}/favorite`, {
+                method: "PATCH",
+                body: JSON.stringify({ favorite: next })
+            });
+            entry.favorite = next;
+            renderVault();
+            showToast(next ? "Ajouté aux favoris" : "Retiré des favoris");
+        } catch (error) {
+            if (authToken) showToast(error.message, "error");
+        }
+    }
+
+    async function deleteEntry(entry) {
+        const confirmed = await confirmDialog({
+            title: "Supprimer cet accès ?",
+            message: `« ${entry.name} » sera définitivement supprimé de votre coffre. Cette action est irréversible.`,
+            confirmLabel: "Supprimer"
+        });
+        if (!confirmed || !authToken || isLocked) return;
+
+        try {
+            await apiFetch(`/api/vault/${entry.id}`, { method: "DELETE" });
+            vaultData = vaultData.filter(item => item.id !== entry.id);
+            if (selectedVaultId === entry.id) selectedVaultId = null;
+            refreshAllViews();
+            showToast("Accès supprimé du coffre");
+        } catch (error) {
+            if (authToken) showToast(error.message, "error");
+        }
+    }
+
+    /* Filtres, tri, recherche */
     document.querySelectorAll(".filter-pill").forEach(pill => {
         pill.addEventListener("click", () => {
-            document.querySelectorAll(".filter-pill").forEach(p => p.classList.remove("active"));
-            pill.classList.add("active");
-            activeFilter = pill.dataset.filter || "all";
+            setFilter(pill.dataset.filter);
             renderVault();
         });
     });
 
-    /* Search input listener */
-    const searchInput = document.getElementById("search");
-    const searchClearBtn = document.getElementById("search-clear");
+    if (sortSelect) {
+        sortSelect.addEventListener("change", () => {
+            sortMode = sortSelect.value;
+            renderVault();
+        });
+    }
+
     if (searchInput) {
-        searchInput.addEventListener("input", (e) => {
-            if (searchClearBtn) {
-                searchClearBtn.classList.toggle("visible", Boolean(e.target.value));
-            }
+        searchInput.addEventListener("input", () => {
+            if (searchClearBtn) searchClearBtn.classList.toggle("visible", Boolean(searchInput.value));
             renderVault();
         });
     }
 
     if (searchClearBtn) {
         searchClearBtn.addEventListener("click", () => {
-            if (searchInput) searchInput.value = "";
+            searchInput.value = "";
             searchClearBtn.classList.remove("visible");
             renderVault();
-            if (searchInput) searchInput.focus();
+            searchInput.focus();
         });
     }
 
-    /* Keyboard shortcuts */
-    window.addEventListener("keydown", (e) => {
-        // Press '/' or Ctrl+K to search
-        if ((e.key === "/" && document.activeElement.tagName !== "INPUT") || (e.ctrlKey && e.key === "k")) {
-            e.preventDefault();
+    /* Raccourcis clavier */
+    window.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+            // L'écran de verrouillage ne se ferme JAMAIS avec Échap
+            const open = [...document.querySelectorAll(".modal-overlay.active")]
+                .filter(m => m.id !== "lock-modal");
+            const top = open[open.length - 1];
+            if (top) {
+                if (top.id === "confirm-modal") settleConfirm(false);
+                else closeModal(top.id);
+            }
+            return;
+        }
+
+        if (!authToken || isLocked) return;
+        if (document.querySelector(".modal-overlay.active")) return;
+
+        const tag = document.activeElement ? document.activeElement.tagName : "";
+        const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+        if ((event.key === "/" && !typing) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")) {
+            event.preventDefault();
             goToPage("vault");
             if (searchInput) searchInput.focus();
-        }
-        // Esc closes active modals
-        if (e.key === "Escape") {
-            document.querySelectorAll(".modal-overlay.active").forEach(m => m.classList.remove("active"));
         }
     });
 
     /* =========================================================
-       CRYPTOGRAPHICALLY SECURE PASSWORD GENERATOR
+       GÉNÉRATEUR DE MOTS DE PASSE
     ========================================================= */
+    /** Entier uniforme dans [0, max[ — échantillonnage par rejet, sans biais de modulo. */
+    function getRandomInt(max) {
+        const limit = Math.floor(0x100000000 / max) * max;
+        const buffer = new Uint32Array(1);
+        let value;
+        do {
+            crypto.getRandomValues(buffer);
+            value = buffer[0];
+        } while (value >= limit);
+        return value % max;
+    }
+
     function generateAdvancedPassword(options = {}) {
         const length = options.length || 20;
-        const useUpper = options.uppercase !== false;
-        const useLower = options.lowercase !== false;
-        const useDigits = options.digits !== false;
-        const useSymbols = options.symbols !== false;
         const avoidAmbiguous = options.avoidAmbiguous === true;
 
         let upperChars = "ABCDEFGHJKLMNPQRSTUVWXYZ";
         let lowerChars = "abcdefghijkmnopqrstuvwxyz";
         let digitChars = "23456789";
-        let symbolChars = "!@#$%^&*()_+-=[]{}|;:,.<>?";
+        const symbolChars = "!@#$%^&*()_+-=[]{}|;:,.<>?";
 
         if (!avoidAmbiguous) {
             upperChars += "IO";
@@ -1080,443 +1744,540 @@
             digitChars += "01";
         }
 
-        let charPool = "";
-        const guaranteed = [];
+        const groups = [];
+        if (options.uppercase !== false) groups.push(upperChars);
+        if (options.lowercase !== false) groups.push(lowerChars);
+        if (options.digits !== false) groups.push(digitChars);
+        if (options.symbols !== false) groups.push(symbolChars);
+        if (groups.length === 0) groups.push(lowerChars, digitChars);
 
-        if (useUpper) {
-            charPool += upperChars;
-            guaranteed.push(upperChars[getRandomInt(upperChars.length)]);
-        }
-        if (useLower) {
-            charPool += lowerChars;
-            guaranteed.push(lowerChars[getRandomInt(lowerChars.length)]);
-        }
-        if (useDigits) {
-            charPool += digitChars;
-            guaranteed.push(digitChars[getRandomInt(digitChars.length)]);
-        }
-        if (useSymbols) {
-            charPool += symbolChars;
-            guaranteed.push(symbolChars[getRandomInt(symbolChars.length)]);
+        const charPool = groups.join("");
+        // Au moins un caractère de chaque famille demandée
+        const chars = groups.slice(0, length).map(group => group[getRandomInt(group.length)]);
+        while (chars.length < length) {
+            chars.push(charPool[getRandomInt(charPool.length)]);
         }
 
-        if (charPool.length === 0) {
-            charPool = lowerChars + digitChars;
-        }
-
-        const remainingLength = Math.max(0, length - guaranteed.length);
-        const randomValues = new Uint32Array(remainingLength);
-        crypto.getRandomValues(randomValues);
-
-        const passwordArray = [...guaranteed];
-        for (let i = 0; i < remainingLength; i++) {
-            passwordArray.push(charPool[randomValues[i] % charPool.length]);
-        }
-
-        // Fisher-Yates shuffle
-        for (let i = passwordArray.length - 1; i > 0; i--) {
+        // Mélange de Fisher-Yates
+        for (let i = chars.length - 1; i > 0; i--) {
             const j = getRandomInt(i + 1);
-            const temp = passwordArray[i];
-            passwordArray[i] = passwordArray[j];
-            passwordArray[j] = temp;
+            [chars[i], chars[j]] = [chars[j], chars[i]];
         }
 
-        return passwordArray.join("");
+        return chars.join("");
     }
 
-    function getRandomInt(max) {
-        const array = new Uint32Array(1);
-        crypto.getRandomValues(array);
-        return array[0] % max;
-    }
+    const genLengthSlider = $("gen-length-slider");
+    const genOutputEl = $("gen-output-text");
+    let generatorForEntry = false;
 
-    /* Generator Modal & Interactive Controls */
-    const generatorModal = document.getElementById("generator-modal");
-    const genLengthSlider = document.getElementById("gen-length-slider");
-    const genLengthVal = document.getElementById("gen-length-val");
-    const genOutputEl = document.getElementById("gen-output-text");
-    const genEntropyBadge = document.getElementById("gen-entropy-badge");
+    function readGeneratorOptions() {
+        return {
+            length: parseInt(genLengthSlider.value, 10),
+            uppercase: $("gen-opt-upper").checked,
+            lowercase: $("gen-opt-lower").checked,
+            digits: $("gen-opt-digits").checked,
+            symbols: $("gen-opt-symbols").checked,
+            avoidAmbiguous: $("gen-opt-ambiguous").checked
+        };
+    }
 
     function updateGeneratorUI() {
-        if (!genLengthSlider) return;
-        const length = parseInt(genLengthSlider.value, 10);
-        if (genLengthVal) genLengthVal.textContent = length;
-
-        const options = {
-            length,
-            uppercase: document.getElementById("gen-opt-upper")?.checked ?? true,
-            lowercase: document.getElementById("gen-opt-lower")?.checked ?? true,
-            digits: document.getElementById("gen-opt-digits")?.checked ?? true,
-            symbols: document.getElementById("gen-opt-symbols")?.checked ?? true,
-            avoidAmbiguous: document.getElementById("gen-opt-ambiguous")?.checked ?? false
-        };
+        const options = readGeneratorOptions();
+        $("gen-length-val").textContent = options.length;
 
         const pwd = generateAdvancedPassword(options);
-        if (genOutputEl) genOutputEl.textContent = pwd;
+        genOutputEl.textContent = pwd;
 
-        const { label, bits } = calculateEntropyAndStrength(pwd);
-        if (genEntropyBadge) {
-            genEntropyBadge.textContent = `${bits} bits • ${label}`;
-            genEntropyBadge.className = `strength-tag ${label}`;
-        }
+        const { label, bits } = analyzePassword(pwd);
+        const badge = $("gen-entropy-badge");
+        badge.textContent = `${bits} bits • ${label}`;
+        badge.className = `strength-tag ${label}`;
     }
 
-    if (genLengthSlider) {
-        genLengthSlider.addEventListener("input", updateGeneratorUI);
+    function openGenerator(forEntry) {
+        generatorForEntry = Boolean(forEntry);
+        $("gen-use-btn").hidden = !generatorForEntry;
+        updateGeneratorUI();
+        openModal("generator-modal", "#gen-copy-btn");
     }
+
+    genLengthSlider.addEventListener("input", updateGeneratorUI);
     document.querySelectorAll(".generator-checkbox").forEach(cb => {
         cb.addEventListener("change", updateGeneratorUI);
     });
+    $("gen-regenerate-btn").addEventListener("click", updateGeneratorUI);
 
-    const regenBtn = document.getElementById("gen-regenerate-btn");
-    if (regenBtn) regenBtn.addEventListener("click", updateGeneratorUI);
+    $("gen-copy-btn").addEventListener("click", () => {
+        copyToClipboardSecure(genOutputEl.textContent, "Mot de passe généré copié (effacé dans 30 s)");
+    });
 
-    const genCopyBtn = document.getElementById("gen-copy-btn");
-    if (genCopyBtn) {
-        genCopyBtn.addEventListener("click", () => {
-            const pwd = genOutputEl?.textContent;
-            if (pwd) copyToClipboardSecure(pwd, "✓ Mot de passe généré copié");
-        });
-    }
+    $("gen-use-btn").addEventListener("click", () => {
+        const pwd = genOutputEl.textContent;
+        closeModal("generator-modal");
+        const input = $("add-password");
+        input.value = pwd;
+        input.type = "text";
+        paintStrengthMeter("add", pwd);
+    });
 
-    const openGenModalBtn = document.getElementById("generate-password");
-    if (openGenModalBtn) {
-        openGenModalBtn.addEventListener("click", () => {
-            updateGeneratorUI();
-            if (generatorModal) generatorModal.classList.add("active");
-        });
-    }
-
-    const quickGenBtn = document.getElementById("quick-generate");
-    if (quickGenBtn) {
-        quickGenBtn.addEventListener("click", () => {
-            const pwd = generateAdvancedPassword({ length: 22 });
-            copyToClipboardSecure(pwd, "✓ Mot de passe fort (22 car.) copié");
-        });
-    }
-
-    const closeGenModalBtn = document.getElementById("close-generator-modal");
-    if (closeGenModalBtn && generatorModal) {
-        closeGenModalBtn.addEventListener("click", () => {
-            generatorModal.classList.remove("active");
-        });
-    }
+    $("generate-password").addEventListener("click", () => openGenerator(false));
+    $("quick-generate").addEventListener("click", () => openGenerator(false));
+    $("modal-inline-gen-btn").addEventListener("click", () => openGenerator(true));
 
     /* =========================================================
-       ADD / EDIT ENTRY MODAL
+       AJOUT / MODIFICATION D'UN ACCÈS
     ========================================================= */
-    const entryModal = document.getElementById("add-modal");
-    const entryForm = document.getElementById("add-form");
-    const entryModalTitle = document.getElementById("entry-modal-title");
-    const openAddModalBtn = document.getElementById("open-add-modal");
-    const closeAddModalBtn = document.getElementById("close-add-modal");
-
-    function openAddModal() {
-        editingEntryId = null;
-        if (entryModalTitle) entryModalTitle.textContent = "Ajouter un accès au coffre";
-        if (entryForm) entryForm.reset();
-        const iconInput = document.getElementById("add-icon");
-        if (iconInput) iconInput.value = "🔐";
-        updateIconPickerSelected("🔐");
-        if (entryModal) entryModal.classList.add("active");
-    }
-
-    function openEditModal(entry) {
-        editingEntryId = entry.id;
-        if (entryModalTitle) entryModalTitle.textContent = "Modifier l'accès";
-        document.getElementById("add-name").value = entry.name;
-        document.getElementById("add-user").value = entry.user;
-        document.getElementById("add-password").value = entry.password;
-        document.getElementById("add-icon").value = entry.icon || "🔐";
-        updateIconPickerSelected(entry.icon || "🔐");
-        if (entryModal) entryModal.classList.add("active");
-    }
+    const entryForm = $("add-form");
+    const entryModalTitle = $("entry-modal-title");
 
     function updateIconPickerSelected(icon) {
         document.querySelectorAll(".icon-preset-btn").forEach(btn => {
-            btn.classList.toggle("selected", btn.dataset.icon === icon);
+            const selected = btn.dataset.icon === icon;
+            btn.classList.toggle("selected", selected);
+            btn.setAttribute("aria-pressed", String(selected));
         });
+    }
+
+    function prepareEntryModal() {
+        entryForm.reset();
+        $("add-password").type = "password";
+        resetToggleButton(entryForm.querySelector(".toggle-password-btn"));
+        $("add-message").textContent = "";
+    }
+
+    function openAddModal() {
+        if (!vaultKey) return;
+        editingEntryId = null;
+        prepareEntryModal();
+        entryModalTitle.textContent = "Ajouter un accès au coffre";
+        $("add-icon").value = "🔐";
+        updateIconPickerSelected("🔐");
+        paintStrengthMeter("add", "");
+        openModal("add-modal", "#add-name");
+    }
+
+    function openEditModal(entry) {
+        if (!vaultKey) return;
+        editingEntryId = entry.id;
+        prepareEntryModal();
+        entryModalTitle.textContent = "Modifier l'accès";
+        $("add-name").value = entry.name;
+        $("add-user").value = entry.user;
+        $("add-password").value = entry.decryptError ? "" : entry.password;
+        $("add-url").value = entry.url || "";
+        $("add-notes").value = entry.notes || "";
+        $("add-totp").value = totpToInputValue(entry.totp);
+        $("add-icon").value = entry.icon || "🔐";
+        updateIconPickerSelected(entry.icon || "🔐");
+        paintStrengthMeter("add", $("add-password").value);
+        openModal("add-modal", "#add-name");
     }
 
     document.querySelectorAll(".icon-preset-btn").forEach(btn => {
         btn.addEventListener("click", () => {
             const icon = btn.dataset.icon || "🔐";
-            const iconInput = document.getElementById("add-icon");
-            if (iconInput) iconInput.value = icon;
+            $("add-icon").value = icon;
             updateIconPickerSelected(icon);
         });
     });
 
-    if (openAddModalBtn) openAddModalBtn.onclick = openAddModal;
-    if (closeAddModalBtn && entryModal) {
-        closeAddModalBtn.onclick = () => entryModal.classList.remove("active");
-    }
+    $("add-icon").addEventListener("input", () => updateIconPickerSelected($("add-icon").value.trim()));
+    $("open-add-modal").addEventListener("click", openAddModal);
 
-    // Inline generator in entry modal
-    const inlineGenBtn = document.getElementById("modal-inline-gen-btn");
-    if (inlineGenBtn) {
-        inlineGenBtn.addEventListener("click", () => {
-            const pwd = generateAdvancedPassword({ length: 20 });
-            const pwdInput = document.getElementById("add-password");
-            if (pwdInput) {
-                pwdInput.value = pwd;
-                pwdInput.type = "text";
-                showToast("✓ Mot de passe fort généré pour ce compte");
+    entryForm.addEventListener("submit", async event => {
+        event.preventDefault();
+        const messageEl = $("add-message");
+        messageEl.textContent = "";
+
+        const name = $("add-name").value.trim();
+        const user = $("add-user").value.trim();
+        const password = $("add-password").value;
+        const url = $("add-url").value.trim();
+        const notes = $("add-notes").value.trim();
+        const totpRaw = $("add-totp").value.trim();
+        const totp = parseTotpInput(totpRaw);
+        const icon = $("add-icon").value.trim() || "🔐";
+
+        if (!name || !user || !password) {
+            messageEl.textContent = "Le service, l'identifiant et le mot de passe sont obligatoires.";
+            return;
+        }
+
+        if (url && !normalizeUrl(url)) {
+            messageEl.textContent = "L'adresse du site n'est pas valide (exemple : https://github.com).";
+            return;
+        }
+
+        if (totpRaw && !totp) {
+            messageEl.textContent = "La clé 2FA n'est pas valide. Collez la clé de configuration (lettres A-Z et chiffres 2-7) ou le lien otpauth:// fourni par le site.";
+            return;
+        }
+
+        if (!vaultKey || isLocked) {
+            messageEl.textContent = "Le coffre est verrouillé.";
+            return;
+        }
+
+        const existing = editingEntryId ? vaultData.find(item => item.id === editingEntryId) : null;
+        const passwordChanged = !existing || existing.decryptError || existing.password !== password;
+        const draft = {
+            password,
+            url,
+            notes,
+            totp,
+            pwdAt: passwordChanged ? new Date().toISOString() : existing.pwdAt
+        };
+
+        const submitBtn = entryForm.querySelector('button[type="submit"]');
+        setBusy(submitBtn, true, "Chiffrement…");
+
+        try {
+            const secrets = await encryptEntrySecrets(draft, vaultKey);
+            const body = JSON.stringify({
+                icon,
+                name,
+                user,
+                favorite: existing ? existing.favorite : false,
+                ...secrets
+            });
+
+            if (existing) {
+                const updated = await apiFetch(`/api/vault/${existing.id}`, { method: "PUT", body });
+                const index = vaultData.findIndex(item => item.id === existing.id);
+                if (index !== -1) vaultData[index] = buildEntry(updated, draft);
+                showToast("Accès mis à jour");
+            } else {
+                const created = await apiFetch("/api/vault", { method: "POST", body });
+                vaultData.push(buildEntry(created, draft));
+                selectedVaultId = created.id;
+                revealedEntryId = null;
+                showToast("Nouvel accès chiffré et enregistré");
             }
-        });
-    }
 
-    if (entryForm) {
-        entryForm.addEventListener("submit", async event => {
-            event.preventDefault();
-            const name = document.getElementById("add-name").value.trim();
-            const user = document.getElementById("add-user").value.trim();
-            const password = document.getElementById("add-password").value;
-            const icon = document.getElementById("add-icon").value.trim() || "🔐";
-            const submitBtn = entryForm.querySelector('button[type="submit"]');
-            submitBtn.disabled = true;
-
-            try {
-                const { passwordCipher, iv } = await encryptForVault(password);
-
-                if (editingEntryId) {
-                    // PUT /api/vault/:id
-                    const updated = await apiFetch(`/api/vault/${editingEntryId}`, {
-                        method: "PUT",
-                        body: JSON.stringify({ icon, name, user, passwordCipher, iv })
-                    });
-
-                    const index = vaultData.findIndex(item => item.id === editingEntryId);
-                    const { label: strength, bits: entropy } = calculateEntropyAndStrength(password);
-                    if (index !== -1) {
-                        vaultData[index] = {
-                            id: updated.id,
-                            icon: updated.icon,
-                            name: updated.name,
-                            user: updated.user,
-                            password,
-                            strength,
-                            entropy,
-                            createdAt: updated.createdAt
-                        };
-                    }
-                    showToast("✓ Accès mis à jour avec succès");
-                } else {
-                    // POST /api/vault
-                    const entry = await apiFetch("/api/vault", {
-                        method: "POST",
-                        body: JSON.stringify({ icon, name, user, passwordCipher, iv })
-                    });
-
-                    const { label: strength, bits: entropy } = calculateEntropyAndStrength(password);
-                    vaultData.push({
-                        id: entry.id,
-                        icon: entry.icon,
-                        name: entry.name,
-                        user: entry.user,
-                        password,
-                        strength,
-                        entropy,
-                        createdAt: entry.createdAt
-                    });
-                    selectedVaultId = entry.id;
-                    showToast("✓ Nouvel accès ajouté au coffre chiffré");
-                }
-
-                renderVault();
-                updateDashboardMetrics();
-                entryModal.classList.remove("active");
-                entryForm.reset();
-            } catch (error) {
-                showToast(error.message, "error");
-            } finally {
-                submitBtn.disabled = false;
-            }
-        });
-    }
+            closeModal("add-modal");
+            entryForm.reset();
+            editingEntryId = null;
+            refreshAllViews();
+        } catch (error) {
+            if (authToken) messageEl.textContent = error.message;
+        } finally {
+            setBusy(submitBtn, false);
+        }
+    });
 
     /* =========================================================
-       SECURITY DASHBOARD & METRICS
+       TABLEAU DE BORD SÉCURITÉ
     ========================================================= */
+    function computeScore() {
+        const readable = vaultData.filter(e => !e.decryptError);
+        const total = readable.length;
+        if (total === 0) return null;
+
+        const counts = getReuseCounts();
+        const weak = readable.filter(isWeak).length;
+        const medium = readable.filter(e => e.strength === "moyen").length;
+        const reused = readable.filter(e => isReused(e, counts)).length;
+
+        const penalty = (weak / total) * 45 + (medium / total) * 12 + (reused / total) * 35;
+        return Math.max(0, Math.min(100, Math.round(100 - penalty)));
+    }
+
+    function issueRowsHtml(entries, subtitle, actionLabel) {
+        return entries.map(e => `
+            <div class="audit-issue-row">
+                <div>
+                    <strong>${escapeHtml(e.name)}</strong>
+                    <small>${escapeHtml(subtitle(e))}</small>
+                </div>
+                <button type="button" class="icon-btn" data-edit-id="${escapeHtml(e.id)}">${actionLabel} ⚡</button>
+            </div>
+        `).join("");
+    }
+
+    function setText(id, value) {
+        const el = $(id);
+        if (el) el.textContent = value;
+    }
+
     function updateDashboardMetrics() {
+        const counts = getReuseCounts();
         const total = vaultData.length;
-        const reuseCounts = getPasswordReuseCounts();
+        const strongCount = vaultData.filter(e => !e.decryptError && e.strength === "fort").length;
+        const weakEntries = vaultData.filter(isWeak);
+        const reusedEntries = vaultData.filter(e => isReused(e, counts));
+        const issueCount = new Set([...weakEntries, ...reusedEntries].map(e => e.id)).size;
+        const score = computeScore();
 
-        const strongCount = vaultData.filter(i => i.strength === "fort").length;
-        const weakCount = vaultData.filter(i => i.strength === "faible").length;
-        const reusedCount = vaultData.filter(i => (reuseCounts[i.password] || 0) > 1).length;
+        setText("stat-total", total);
+        setText("stat-strong", strongCount);
+        setText("stat-alert", weakEntries.length);
+        setText("stat-reused", reusedEntries.length);
 
-        // Metric cards
-        const elTotal = document.getElementById("stat-total");
-        const elStrong = document.getElementById("stat-strong");
-        const elAlert = document.getElementById("stat-alert");
-        const elReused = document.getElementById("stat-reused");
+        setText("security-score-val", score === null ? "—" : `${score}%`);
+        setText("home-stat-total", total);
+        setText("home-stat-score", score === null ? "—" : `${score}%`);
+        setText("home-stat-issues", issueCount);
 
-        if (elTotal) elTotal.textContent = total;
-        if (elStrong) elStrong.textContent = strongCount;
-        if (elAlert) elAlert.textContent = weakCount;
-        if (elReused) elReused.textContent = reusedCount;
+        const issuesTile = $("home-issues-tile");
+        if (issuesTile) issuesTile.classList.toggle("has-issues", issueCount > 0);
 
-        // Security score calculation
-        let score = 100;
-        if (total === 0) {
-            score = 0;
-        } else {
-            const weakPenalty = (weakCount / total) * 45;
-            const reusePenalty = (reusedCount / total) * 35;
-            score = Math.max(0, Math.min(100, Math.round(100 - weakPenalty - reusePenalty)));
-        }
+        const scoreColor = score === null ? "var(--text-dim)"
+            : score >= 80 ? "var(--state-success)"
+            : score >= 50 ? "var(--state-warning)"
+            : "var(--state-danger)";
 
-        const scoreTextEl = document.getElementById("security-score-val");
-        if (scoreTextEl) scoreTextEl.textContent = `${score}%`;
+        const homeScore = $("home-stat-score");
+        if (homeScore) homeScore.style.color = scoreColor;
 
-        // SVG Radial arc
-        const circle = document.getElementById("score-progress-circle");
+        const circle = $("score-progress-circle");
         if (circle) {
-            const radius = circle.r.baseVal.value;
-            const circumference = 2 * Math.PI * radius;
-            const offset = circumference - (score / 100) * circumference;
+            const circumference = 2 * Math.PI * circle.r.baseVal.value;
             circle.style.strokeDasharray = `${circumference} ${circumference}`;
-            circle.style.strokeDashoffset = offset;
-
-            if (score >= 80) {
-                circle.style.stroke = "var(--state-success)";
-            } else if (score >= 50) {
-                circle.style.stroke = "var(--state-warning)";
-            } else {
-                circle.style.stroke = "var(--state-danger)";
-            }
+            circle.style.strokeDashoffset = circumference - ((score || 0) / 100) * circumference;
+            circle.style.stroke = scoreColor;
         }
 
-        // Weak passwords list in dashboard
-        const weakListEl = document.getElementById("dashboard-weak-list");
+        setText("security-score-summary",
+            score === null ? "Ajoutez des accès pour obtenir votre indice de sécurité."
+            : issueCount === 0 ? "Aucun problème détecté : tous vos mots de passe sont uniques et suffisamment robustes."
+            : `${issueCount} accès ${issueCount > 1 ? "méritent" : "mérite"} votre attention : remplacez les mots de passe faibles ou réutilisés pour faire remonter l'indice.`);
+
+        const weakListEl = $("dashboard-weak-list");
         if (weakListEl) {
-            const weakEntries = vaultData.filter(e => e.strength === "faible");
-            if (weakEntries.length === 0) {
-                weakListEl.innerHTML = `<div style="color:var(--state-success);padding:10px;font-size:0.85rem;">✓ Aucun mot de passe faible détecté. Excellent !</div>`;
-            } else {
-                weakListEl.innerHTML = weakEntries.map(e => `
-                    <div class="audit-issue-row">
-                        <div>
-                            <strong>${escapeHtml(e.name)}</strong>
-                            <small style="color:var(--text-dim);display:block;">${escapeHtml(e.user)}</small>
-                        </div>
-                        <button class="icon-btn" onclick="window.VaultApp.openEdit('${e.id}')">Renforcer ⚡</button>
-                    </div>
-                `).join("");
-            }
+            weakListEl.innerHTML = weakEntries.length === 0
+                ? '<div class="audit-ok">✓ Aucun mot de passe faible détecté.</div>'
+                : issueRowsHtml(weakEntries, e => `${e.user} · ${e.entropy} bits`, "Renforcer");
         }
 
-        // Reused passwords list in dashboard
-        const reusedListEl = document.getElementById("dashboard-reused-list");
+        const reusedListEl = $("dashboard-reused-list");
         if (reusedListEl) {
-            const reusedEntries = vaultData.filter(e => (reuseCounts[e.password] || 0) > 1);
-            if (reusedEntries.length === 0) {
-                reusedListEl.innerHTML = `<div style="color:var(--state-success);padding:10px;font-size:0.85rem;">✓ Aucun mot de passe n'est réutilisé sur plusieurs services.</div>`;
-            } else {
-                reusedListEl.innerHTML = reusedEntries.map(e => `
-                    <div class="audit-issue-row">
-                        <div>
-                            <strong>${escapeHtml(e.name)}</strong>
-                            <small style="color:var(--state-danger);display:block;">Mot de passe dupliqué</small>
-                        </div>
-                        <button class="icon-btn" onclick="window.VaultApp.openEdit('${e.id}')">Changer ⚡</button>
-                    </div>
-                `).join("");
-            }
+            reusedListEl.innerHTML = reusedEntries.length === 0
+                ? '<div class="audit-ok">✓ Aucun mot de passe réutilisé sur plusieurs services.</div>'
+                : issueRowsHtml(reusedEntries, e => `Partagé par ${counts.get(e.password)} accès`, "Changer");
+        }
+
+        const recentEl = $("home-recent-list");
+        if (recentEl) {
+            const time = (value) => new Date(value).getTime() || 0;
+            const recent = [...vaultData]
+                .sort((a, b) => Number(b.favorite) - Number(a.favorite) || time(b.updatedAt) - time(a.updatedAt))
+                .slice(0, 4);
+
+            $("home-recent").hidden = recent.length === 0;
+            recentEl.innerHTML = recent.map(e => `
+                <div class="quick-access-row">
+                    <button type="button" class="quick-access-main" data-open-id="${escapeHtml(e.id)}">
+                        <span class="vault-item-icon" aria-hidden="true">${escapeHtml(e.icon)}</span>
+                        <span class="vault-item-meta">
+                            <strong>${e.favorite ? '<span class="fav-mark">★</span> ' : ""}${escapeHtml(e.name)}</strong>
+                            <small>${escapeHtml(e.user)}</small>
+                        </span>
+                    </button>
+                    ${e.decryptError ? "" : `<button type="button" class="icon-btn" data-quick-copy="${escapeHtml(e.id)}" title="Copier le mot de passe">⧉ Copier</button>`}
+                </div>
+            `).join("");
         }
     }
 
+    function openEntryById(id, edit) {
+        const entry = vaultData.find(e => e.id === id);
+        if (!entry) return;
+        setFilter("all");
+        if (searchInput) searchInput.value = "";
+        if (searchClearBtn) searchClearBtn.classList.remove("visible");
+        revealedEntryId = null;
+        selectedVaultId = entry.id;
+        goToPage("vault");
+        if (edit) openEditModal(entry);
+    }
+
+    // Délégation d'événements : aucun gestionnaire « onclick » en ligne
+    // (ils sont bloqués par la CSP).
+    document.addEventListener("click", event => {
+        const editBtn = event.target.closest("[data-edit-id]");
+        if (editBtn) return openEntryById(editBtn.dataset.editId, true);
+
+        const openBtn = event.target.closest("[data-open-id]");
+        if (openBtn) return openEntryById(openBtn.dataset.openId, false);
+
+        const copyBtn = event.target.closest("[data-quick-copy]");
+        if (copyBtn) {
+            const entry = vaultData.find(e => e.id === copyBtn.dataset.quickCopy);
+            if (entry) copyToClipboardSecure(entry.password, `Mot de passe « ${entry.name} » copié (effacé dans 30 s)`);
+        }
+    });
+
     /* =========================================================
-       DELETE ACCOUNT MODAL
+       COMPTE : PROFIL, MOT DE PASSE MAÎTRE, SUPPRESSION
     ========================================================= */
-    const deleteAccountModal = document.getElementById("delete-account-modal");
-    const openDeleteBtn = document.getElementById("open-delete-account-modal");
-    const closeDeleteBtn = document.getElementById("close-delete-account-modal");
-    const confirmDeleteBtn = document.getElementById("confirm-delete-account");
+    async function openAccountModal() {
+        if (!currentUser) return;
+        setText("account-since", "…");
+        setText("account-kdf", `${vaultIterations.toLocaleString("fr-FR")} itérations PBKDF2`);
+        $("account-kdf-hint").hidden = vaultIterations >= serverKdfIterations;
+        openModal("account-modal", "[data-close-modal]");
 
-    if (openDeleteBtn && deleteAccountModal) {
-        openDeleteBtn.onclick = () => {
-            document.getElementById("delete-account-password").value = "";
-            deleteAccountModal.classList.add("active");
-        };
+        try {
+            const account = await apiFetch("/api/account");
+            setText("account-since", formatDate(account.createdAt));
+        } catch {
+            setText("account-since", "—");
+        }
     }
 
-    if (closeDeleteBtn && deleteAccountModal) {
-        closeDeleteBtn.onclick = () => deleteAccountModal.classList.remove("active");
-    }
+    document.querySelectorAll("[data-action='account']").forEach(btn => {
+        btn.addEventListener("click", openAccountModal);
+    });
 
-    if (confirmDeleteBtn) {
-        confirmDeleteBtn.onclick = async () => {
-            const password = document.getElementById("delete-account-password").value;
-            if (!password) {
-                showToast("Mot de passe maître requis", "error");
-                return;
+    $("open-change-password").addEventListener("click", () => {
+        closeModal("account-modal");
+        $("password-form").reset();
+        $("pw-message").textContent = "";
+        paintStrengthMeter("pw", "");
+        openModal("password-modal", "#pw-current");
+    });
+
+    $("password-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        const messageEl = $("pw-message");
+        const current = $("pw-current").value;
+        const next = $("pw-new").value;
+        const confirm = $("pw-confirm").value;
+        messageEl.textContent = "";
+
+        if (next.length < 8 || next.length > 128) {
+            messageEl.textContent = "Le nouveau mot de passe maître doit contenir entre 8 et 128 caractères.";
+            return;
+        }
+        if (analyzePassword(next).level < 2) {
+            messageEl.textContent = "Ce mot de passe est trop facile à deviner pour protéger votre coffre.";
+            return;
+        }
+        if (next !== confirm) {
+            messageEl.textContent = "Les deux saisies du nouveau mot de passe ne correspondent pas.";
+            return;
+        }
+        if (!vaultKey || isLocked) {
+            messageEl.textContent = "Le coffre est verrouillé.";
+            return;
+        }
+        if (vaultData.some(e => e.decryptError)) {
+            messageEl.textContent = "Certaines entrées sont illisibles avec la clé actuelle. Modifiez-les ou supprimez-les avant de changer de mot de passe maître.";
+            return;
+        }
+
+        const submitBtn = $("pw-submit");
+        setBusy(submitBtn, true, "Rechiffrement du coffre…");
+
+        try {
+            const email = currentUser.email;
+            const authKey = await deriveAuthKey(current, email);
+
+            // On vérifie l'ancien mot de passe avant le travail coûteux
+            await apiFetch("/api/verify", { method: "POST", body: JSON.stringify({ authKey }) });
+
+            // Liste à jour depuis le serveur, pour ne laisser aucune entrée
+            // chiffrée avec l'ancienne clé.
+            await loadVaultFromServer();
+            if (vaultData.some(e => e.decryptError)) {
+                throw new Error("Certaines entrées sont illisibles avec la clé actuelle. Rien n'a été modifié.");
             }
 
-            confirmDeleteBtn.disabled = true;
-            try {
-                await apiFetch("/api/account", {
-                    method: "DELETE",
-                    body: JSON.stringify({ password })
-                });
+            const newSalt = bufToB64(crypto.getRandomValues(new Uint8Array(16)).buffer);
+            const newIterations = Math.max(serverKdfIterations, vaultIterations);
+            const newAuthKey = await deriveAuthKey(next, email);
+            const newKey = await deriveVaultKey(next, newSalt, newIterations);
 
-                deleteAccountModal.classList.remove("active");
-                logout();
-                showToast("✓ Compte et coffre supprimés définitivement.");
-            } catch (error) {
-                showToast(error.message, "error");
-            } finally {
-                confirmDeleteBtn.disabled = false;
+            const entries = [];
+            for (const entry of vaultData) {
+                entries.push({ id: entry.id, ...(await encryptEntrySecrets(entry, newKey)) });
             }
-        };
-    }
+
+            const result = await apiFetch("/api/account/password", {
+                method: "POST",
+                body: JSON.stringify({
+                    authKey,
+                    newAuthKey,
+                    newVaultSalt: newSalt,
+                    kdfIterations: newIterations,
+                    entries
+                })
+            });
+
+            authToken = result.token;
+            vaultSalt = result.vaultSalt;
+            vaultIterations = result.kdfIterations;
+            vaultKey = newKey;
+
+            closeModal("password-modal");
+            $("password-form").reset();
+            refreshAllViews();
+            showToast("Mot de passe maître changé — coffre rechiffré, autres sessions déconnectées");
+        } catch (error) {
+            if (!authToken) return;
+            messageEl.textContent = error.status === 403
+                ? "Mot de passe maître actuel incorrect."
+                : error.message;
+        } finally {
+            setBusy(submitBtn, false);
+        }
+    });
+
+    $("open-delete-account-modal").addEventListener("click", () => {
+        closeModal("account-modal");
+        $("delete-account-form").reset();
+        $("delete-account-message").textContent = "";
+        openModal("delete-account-modal", "#delete-account-password");
+    });
+
+    $("delete-account-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        const messageEl = $("delete-account-message");
+        const password = $("delete-account-password").value;
+        const confirmBtn = $("confirm-delete-account");
+        messageEl.textContent = "";
+
+        if (!password || !currentUser) return;
+
+        setBusy(confirmBtn, true, "Suppression…");
+        try {
+            const authKey = await deriveAuthKey(password, currentUser.email);
+            await apiFetch("/api/account", {
+                method: "DELETE",
+                body: JSON.stringify({ authKey })
+            });
+
+            logout({ silent: true });
+            showToast("Compte et coffre supprimés définitivement.");
+        } catch (error) {
+            if (!authToken) return;
+            messageEl.textContent = error.status === 403 ? "Mot de passe maître incorrect." : error.message;
+        } finally {
+            setBusy(confirmBtn, false);
+        }
+    });
 
     /* =========================================================
-       TOAST NOTIFICATION ENGINE
-    ========================================================= */
-    let toastTimer = null;
-    function showToast(message, type = "success") {
-        const toast = document.getElementById("toast");
-        if (!toast) return;
-
-        let icon = "✓";
-        if (type === "error") icon = "✕";
-        if (type === "warning") icon = "⚠️";
-
-        toast.innerHTML = `<span>${icon}</span><span>${escapeHtml(message)}</span>`;
-        toast.className = "";
-        if (type === "error") toast.classList.add("error");
-        if (type === "warning") toast.classList.add("warning");
-        toast.classList.add("show");
-
-        clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => {
-            toast.classList.remove("show");
-        }, 3200);
-    }
-
-    /* =========================================================
-       THREE.JS DIGITAL VAULT VISUALIZATION
+       VISUALISATION 3D (THREE.JS)
+       Ne tourne que lorsque la page d'accueil est réellement visible.
     ========================================================= */
     function initThreeVaultVisualization() {
-        const container = document.getElementById("three-container");
+        const container = $("three-container");
         if (!container || typeof THREE === "undefined") return;
 
         try {
+            const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            const homePage = $("home");
+
             const scene = new THREE.Scene();
             const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
             camera.position.set(0, 1, 8.8);
 
-            const renderer = new THREE.WebGLRenderer({
-                antialias: true,
-                alpha: true,
-                powerPreference: "high-performance"
-            });
+            const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
             renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
             container.appendChild(renderer.domElement);
 
-            // Lights
             scene.add(new THREE.AmbientLight(0x0c1e3d, 2.5));
             const blueLight = new THREE.PointLight(0x3b82f6, 6, 30);
             blueLight.position.set(4, 5, 5);
@@ -1526,49 +2287,35 @@
             cyanLight.position.set(-4, 2, 4);
             scene.add(cyanLight);
 
-            // Digital Vault Group
             const vaultGroup = new THREE.Group();
             scene.add(vaultGroup);
 
-            // Vault Body
             const bodyGeo = new THREE.BoxGeometry(3.1, 3.4, 2.3);
-            const bodyMat = new THREE.MeshStandardMaterial({
+            vaultGroup.add(new THREE.Mesh(bodyGeo, new THREE.MeshStandardMaterial({
                 color: 0x091224,
                 metalness: 0.85,
                 roughness: 0.25
-            });
-            const vaultBody = new THREE.Mesh(bodyGeo, bodyMat);
-            vaultGroup.add(vaultBody);
+            })));
 
-            // Glowing Wireframe Edges
-            const edgeLines = new THREE.LineSegments(
+            vaultGroup.add(new THREE.LineSegments(
                 new THREE.EdgesGeometry(bodyGeo),
                 new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.65 })
-            );
-            vaultGroup.add(edgeLines);
+            ));
 
-            // Vault Door
-            const doorMat = new THREE.MeshStandardMaterial({
-                color: 0x0f1d38,
-                metalness: 0.9,
-                roughness: 0.2
-            });
-            const door = new THREE.Mesh(new THREE.BoxGeometry(2.5, 2.9, 0.2), doorMat);
+            const door = new THREE.Mesh(
+                new THREE.BoxGeometry(2.5, 2.9, 0.2),
+                new THREE.MeshStandardMaterial({ color: 0x0f1d38, metalness: 0.9, roughness: 0.2 })
+            );
             door.position.z = 1.2;
             vaultGroup.add(door);
 
-            // Electronic Dial Ring
-            const dialMat = new THREE.MeshStandardMaterial({
-                color: 0x00f0ff,
-                emissive: 0x005577,
-                metalness: 0.8,
-                roughness: 0.2
-            });
-            const dial = new THREE.Mesh(new THREE.TorusGeometry(0.68, 0.08, 16, 64), dialMat);
+            const dial = new THREE.Mesh(
+                new THREE.TorusGeometry(0.68, 0.08, 16, 64),
+                new THREE.MeshStandardMaterial({ color: 0x00f0ff, emissive: 0x005577, metalness: 0.8, roughness: 0.2 })
+            );
             dial.position.z = 1.34;
             vaultGroup.add(dial);
 
-            // Rotating Cyber Rings around Vault
             const rings = [];
             [2.2, 2.9, 3.6].forEach((rad, idx) => {
                 const ring = new THREE.Mesh(
@@ -1585,7 +2332,6 @@
                 rings.push(ring);
             });
 
-            // Particles
             const particleCount = 450;
             const pos = new Float32Array(particleCount * 3);
             for (let i = 0; i < particleCount * 3; i++) {
@@ -1599,29 +2345,32 @@
             );
             scene.add(particles);
 
-            // Mouse parallax
             let mouseX = 0, mouseY = 0;
-            window.addEventListener("mousemove", (e) => {
-                mouseX = e.clientX / window.innerWidth - 0.5;
-                mouseY = e.clientY / window.innerHeight - 0.5;
+            window.addEventListener("mousemove", event => {
+                mouseX = event.clientX / window.innerWidth - 0.5;
+                mouseY = event.clientY / window.innerHeight - 0.5;
             }, { passive: true });
 
+            const isVisible = () =>
+                !document.hidden &&
+                appContainer.classList.contains("visible") &&
+                homePage.classList.contains("active") &&
+                container.clientWidth > 0;
+
             function resize() {
-                const w = container.clientWidth || 650;
-                const h = container.clientHeight || 650;
+                const w = container.clientWidth;
+                const h = container.clientHeight;
+                if (!w || !h) return;
                 camera.aspect = w / h;
                 camera.updateProjectionMatrix();
                 renderer.setSize(w, h, false);
             }
-            window.addEventListener("resize", resize);
-            resize();
 
             const clock = new THREE.Clock();
-            function animate() {
-                requestAnimationFrame(animate);
-                const t = clock.getElapsedTime();
+            let frameId = null;
 
-                // Gentle rotation & hover tracking
+            function renderFrame() {
+                const t = clock.getElapsedTime();
                 const targetY = mouseX * 0.35 + Math.sin(t * 0.4) * 0.15;
                 const targetX = mouseY * 0.2 + Math.cos(t * 0.3) * 0.05;
                 vaultGroup.rotation.y += (targetY - vaultGroup.rotation.y) * 0.04;
@@ -1630,33 +2379,51 @@
                 rings[0].rotation.z += 0.008;
                 rings[1].rotation.x += 0.006;
                 rings[2].rotation.y += 0.009;
-
                 particles.rotation.y = t * 0.015;
 
                 renderer.render(scene, camera);
             }
-            animate();
+
+            function loop() {
+                frameId = null;
+                if (!isVisible()) return; // la boucle s'arrête ; elle reprendra via wake()
+                renderFrame();
+                if (!reduceMotion) frameId = requestAnimationFrame(loop);
+            }
+
+            function wake() {
+                if (frameId !== null) return;
+                frameId = requestAnimationFrame(() => {
+                    resize();
+                    loop();
+                });
+            }
+
+            window.addEventListener("resize", () => {
+                resize();
+                wake();
+            });
+            document.addEventListener("visibilitychange", wake);
+            onHomeVisible = wake;
+            wake();
         } catch (e) {
             console.warn("Three.js initialization failed :", e);
         }
     }
 
-    // Expose global helper for dashboard inline buttons
-    window.VaultApp = {
-        openEdit: (id) => {
-            const entry = vaultData.find(e => e.id === id);
-            if (entry) {
-                goToPage("vault");
-                selectedVaultId = entry.id;
-                renderVault();
-                renderVaultDetail(entry);
-                openEditModal(entry);
-            }
-        }
-    };
+    // Un message d'erreur de formulaire doit toujours être visible, même
+    // quand la fenêtre modale est plus haute que l'écran.
+    document.querySelectorAll(".form-feedback").forEach(el => {
+        new MutationObserver(() => {
+            if (el.textContent) el.scrollIntoView({ block: "nearest" });
+        }).observe(el, { childList: true, characterData: true, subtree: true });
+    });
 
-    // Initialize application
+    /* =========================================================
+       INITIALISATION
+    ========================================================= */
+    setAuthMode("login");
+    setFilter("all");
     checkServerStatus();
     initThreeVaultVisualization();
-
 })();
